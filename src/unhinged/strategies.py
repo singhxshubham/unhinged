@@ -62,11 +62,11 @@ class Strategy:
         """Default: most recent likes first (the list is kept oldest first)."""
         return likers[::-1]
 
-    def reserve(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+    def reserve(self, ctx: RankContext, S: np.ndarray, top: np.ndarray) -> np.ndarray | None:
         """Optional guaranteed introductions: reserved[v] = candidate or -1.
 
         S is the masked score matrix (-inf where the viewer may not see the
-        candidate). Default: no reservations.
+        candidate); top holds each viewer's current feed. Default: none.
         """
         return None
 
@@ -153,31 +153,39 @@ class FairExposureStrategy(ReciprocalCapacityStrategy):
 class IntroFloorStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, plus one guaranteed introduction a day for starved users.
 
-    Every user whose starvation is at least `threshold` (3 active days without
-    a match by default) and whose likes queue has room is placed in one
-    viewer's feed today: the viewer with the best mutual score for them who
-    hasn't already been given an introduction. Most-starved users go first.
-    Each viewer gets at most one reserved slot a day, so no one's feed fills
-    up with introductions.
+    A user is starved when starvation >= `threshold` (with the default
+    10-day give-up window, 0.3 means 3 active days without a match) and
+    their likes queue has room. Each starved user is added to one viewer's
+    feed today: the free viewer with the best mutual score for them, among
+    viewers who
+    - don't already have them in today's feed (that would add nothing), and
+    - are more likely than their own usual like rate to like them (so the
+      slot is a real chance, not a likely rejection).
+    Most-starved users go first; each viewer gives at most one reserved slot
+    a day.
     """
 
     name = "intro_floor"
     threshold = 0.3
 
-    def reserve(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+    def reserve(self, ctx: RankContext, S: np.ndarray, top: np.ndarray) -> np.ndarray | None:
+        if ctx.starvation is None or ctx.p_hat is None:
+            return None
         n = S.shape[0]
         out = np.full(n, -1, dtype=np.int64)
-        if ctx.starvation is None:
-            return None
         room = ctx.pending < ctx.review_cap
         starved = np.flatnonzero((ctx.starvation >= self.threshold) & room)
+        starved = starved[np.isfinite(S[:, starved]).any(axis=0)]  # skip users nobody can see (e.g. left)
         if starved.size == 0:
             return out
+        in_top = np.zeros(S.shape, dtype=bool)
+        in_top[np.arange(n)[:, None], top] = True
+        interested = ctx.p_hat > ctx.stats.like_rate().astype(np.float32)[:, None]
         tie_break = ctx.rng.random(starved.size)
         order = starved[np.lexsort((tie_break, -ctx.starvation[starved]))]
         free = np.ones(n, dtype=bool)
         for c in order:
-            col = np.where(free, S[:, c], -np.inf)
+            col = np.where(free & ~in_top[:, c] & interested[:, c], S[:, c], -np.inf)
             v = int(np.argmax(col))
             if not np.isfinite(col[v]):
                 continue
