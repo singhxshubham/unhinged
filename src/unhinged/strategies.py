@@ -38,7 +38,7 @@ class RankContext:
     review_cap: int  # inbound likes a user can review per day
     rng: np.random.Generator
     p_true: np.ndarray | None = None  # true like odds, only filled for the oracle
-    # 0 = matched today, 1 = no match for giveup_after_days or longer
+    # 0 = just joined or matched today, 1 = no match for giveup_after_days active days or more
     starvation: np.ndarray | None = None
 
 
@@ -119,8 +119,9 @@ class FairExposureStrategy(ReciprocalCapacityStrategy):
     - on the viewer: only where the viewer is more likely than their own
       usual like rate to like the starved person, because that is the like the
       starved person needs;
-    - on the candidate: only while they still have room in their likes queue,
-      so the boost never undoes the capacity discount.
+    - on the candidate: scaled down as their likes queue fills (full lift
+      with an empty queue, none with a full one), so a busy starved user is
+      never pushed above an equally good candidate with room.
     """
 
     name = "fair_exposure"
@@ -133,7 +134,7 @@ class FairExposureStrategy(ReciprocalCapacityStrategy):
             return base
         like_rate = ctx.stats.like_rate().astype(np.float32)
         interest = sigmoid((ctx.p_hat - like_rate[:, None]) / self.gate_width).astype(np.float32)
-        has_room = (ctx.pending < ctx.review_cap).astype(np.float32)
+        has_room = np.clip(1.0 - ctx.pending / ctx.review_cap, 0.0, 1.0).astype(np.float32)
         lift = 1.0 + self.boost * (ctx.starvation * has_room)[None, :] * interest
         return base * lift
 

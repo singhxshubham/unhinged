@@ -121,9 +121,10 @@ def test_fair_exposure_lifts_starved_candidate_the_viewer_is_into():
 def test_fair_exposure_does_not_lift_where_viewer_is_not_interested():
     from unhinged.strategies import FairExposureStrategy
 
-    # Candidate 1: unstarved, mutual 0.5. Candidate 2: starved, but viewer 0
-    # is unlikely to like them (0.1, below the viewer's usual 1/3).
-    p_hat = [[0.0, 0.5, 0.1], [0.5, 0.0, 0.0], [0.9, 0.0, 0.0]]
+    # Candidate 1: unstarved, mutual 0.5. Candidate 2: starved, mutual about
+    # 0.39, and viewer 0 is less likely than usual (0.25 < 1/3) to like them.
+    # An ungated x2 boost would lift candidate 2 to about 0.78, above candidate 1.
+    p_hat = [[0.0, 0.5, 0.25], [0.5, 0.0, 0.0], [0.9, 0.0, 0.0]]
     s = FairExposureStrategy().scores(_fair_ctx(p_hat, [0.0, 0.0, 1.0]))
     assert s[0, 2] < s[0, 1]
 
@@ -136,6 +137,11 @@ def test_fair_exposure_respects_full_queues():
     fair = FairExposureStrategy().scores(ctx)
     plain = ReciprocalCapacityStrategy().scores(ctx)
     assert fair[0, 2] == pytest.approx(plain[0, 2])
+    # A nearly full queue: the starved candidate must not outrank an equally
+    # good unstarved candidate with an empty queue.
+    busy = _fair_ctx(p_hat, [0.0, 0.0, 1.0], pending=[0, 0, 4])
+    s = FairExposureStrategy().scores(busy)
+    assert s[0, 2] <= s[0, 1]
 
 
 def test_starvation_counts_active_unmatched_days(city):
@@ -143,25 +149,29 @@ def test_starvation_counts_active_unmatched_days(city):
 
     class Recorder(RandomStrategy):
         def __init__(self):
-            self.starvation, self.views = [], []
+            self.starvation = []
 
         def scores(self, ctx):
             self.starvation.append(ctx.starvation.copy())
-            self.views.append(ctx.stats.sent_views.copy())
             return super().scores(ctx)
 
     pop, pairs = city
-    cfg = SimConfig(days=6, seed=4)
+    cfg = SimConfig(days=8, seed=4)
     rec = Recorder()
     res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), rec, cfg)
-    matched = {u for a, b, _ in res.matches for u in (a, b)}
+    first_match = {}
+    for a, b, d in res.matches:
+        first_match.setdefault(a, d)
+        first_match.setdefault(b, d)
     assert not rec.starvation[0].any()
-    for d in range(1, cfg.days):
-        assert (rec.starvation[d] <= d / cfg.giveup_after_days + 1e-6).all()
-    # Someone who never matched and acted on every day so far is at d / giveup.
-    acted_every_day = np.all([rec.views[d + 1] > rec.views[d] for d in range(cfg.days - 1)], axis=0)
-    never = np.array([u not in matched for u in range(pop.size)])
-    users = np.flatnonzero(acted_every_day & never & (res.left_reason == 0))
-    assert users.size > 0
-    d = cfg.days - 1
-    assert np.allclose(rec.starvation[d][users], (d) / cfg.giveup_after_days)
+    for d in range(cfg.days):
+        for u in range(pop.size):
+            left = res.left_day[u]
+            if (left != -1 and left < d) or (u in first_match and first_match[u] < d):
+                continue
+            # Still active and never matched before day d: counts every day,
+            # including users with nobody left to see.
+            assert rec.starvation[d][u] == pytest.approx(min(d / cfg.giveup_after_days, 1.0)), (u, d)
+    # A user who matched has a reset counter the next day.
+    u, d = next((u, d) for u, d in first_match.items() if d + 1 < cfg.days and res.left_day[u] == -1)
+    assert rec.starvation[d + 1][u] == pytest.approx(0.0)

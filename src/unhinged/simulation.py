@@ -116,8 +116,10 @@ def run_simulation(
     match_days: list[list[int]] = [[] for _ in range(n)]
     last_match_day = np.zeros(n, dtype=np.int32)
     recent = np.zeros(n, dtype=np.int32)
-    # Days a user was active (sent or reviewed at least one like) since their
-    # last match. Dormant days don't count, so inactivity is never rewarded.
+    # Days a user has been active on the app since their last match (or since
+    # joining). The simulator has no voluntary dormancy, so every active day
+    # counts, including days spent waiting on likes after running out of new
+    # profiles. A real app should only count days the user actually opened it.
     active_days_unmatched = np.zeros(n, dtype=np.int32)
     matched_today = np.zeros(n, dtype=bool)
 
@@ -201,7 +203,6 @@ def run_simulation(
             starvation=np.clip(active_days_unmatched / cfg.giveup_after_days, 0.0, 1.0).astype(np.float32),
         )
 
-        views_at_start = stats.sent_views.copy()
         matched_today[:] = False
 
         # 1. Feed
@@ -252,8 +253,7 @@ def run_simulation(
                     make_match(u, liker, day)
             inbound[u] = [(l, when[l]) for l, _ in queue if l not in reviewed]
 
-        acted = active & (stats.sent_views > views_at_start)
-        active_days_unmatched[acted & ~matched_today] += 1
+        active_days_unmatched[active & ~matched_today] += 1
 
         # 3. Bad churn: long stretches with no match
         quiet = active & (day - last_match_day >= cfg.giveup_after_days)
