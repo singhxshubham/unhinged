@@ -25,8 +25,8 @@ so strategies only have to rank.
                (capacity-discounted) feed; best picks go to people who
                are currently dry
 - paced_inbound
-               paced_busy, plus busy users review incoming likes oldest
-               first instead of best first
+               paced_busy, plus busy users review incoming likes in arrival
+               order instead of best first
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -227,9 +227,8 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
 
     In the simulator a "recent match" is a fatigue proxy, not "something
     going": matches don't stay open, so it also covers matches that led to a
-    bad date or no date. Inbound likes are not paced (busy users still review
-    their best likers first); that is a possible follow-up, but holding
-    likes back would need an exemption from like expiry.
+    bad date or no date. Inbound likes are not paced here (busy users still
+    review their best likers first); see PacedInboundStrategy.
     """
 
     name = "paced_busy"
@@ -249,11 +248,18 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
 class PacedInboundStrategy(PacedBusyStrategy):
     """paced_busy, plus pacing on the receiving side.
 
-    A user with a match in the last 7 days reviews incoming likes oldest
-    first (the ones closest to expiring) instead of best first. Their best
-    likers wait a few days rather than being reviewed, and usually rejected,
-    while the user is tired from recent matches. Users with no recent match
-    still review best first.
+    A user with a match in the last 7 days (including earlier today) reviews
+    incoming likes in arrival order, oldest first, instead of best first.
+    Users with no recent match still review best first.
+
+    What this actually does: busy users are mostly popular users with long
+    queues. Arrival order spreads their limited daily reviews across more
+    distinct likers and reviews likes before they expire, instead of always
+    answering the same top likers. It does NOT reliably hold the best likers
+    back for later: the busy window and like expiry are both 7 days, so a
+    like that arrives while someone is busy usually expires before they stop
+    being busy. A deadline-aware order (best first among likes about to
+    expire) is a possible refinement.
     """
 
     name = "paced_inbound"

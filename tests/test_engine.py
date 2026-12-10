@@ -499,3 +499,39 @@ def test_paced_inbound_orders_busy_users_oldest_first():
     assert PacedInboundStrategy().order_inbound(0, likers, ctx) == [1, 2, 3]
     ctx.recent_matches = np.array([0, 0, 0, 0])
     assert PacedInboundStrategy().order_inbound(0, likers, ctx) == [2, 3, 1]  # best first
+    ctx.recent_matches = None
+    assert PacedInboundStrategy().order_inbound(0, likers, ctx) == [2, 3, 1]  # no info: best first
+
+
+def test_inbound_queue_reaches_strategies_oldest_first_and_busy_is_live(city):
+    from unhinged.strategies import PacedInboundStrategy
+
+    class Recorder(PacedInboundStrategy):
+        def __init__(self):
+            self.day = -1
+            self.first_seen = {}
+            self.orders = []
+            self.busy_snapshots = []
+
+        def scores(self, ctx):
+            self.day += 1
+            return super().scores(ctx)
+
+        def order_inbound(self, user, likers, ctx):
+            for l in likers:
+                self.first_seen.setdefault((user, l), self.day)
+            self.orders.append([self.first_seen[(user, l)] for l in likers])
+            self.busy_snapshots.append((self.day, user, int(ctx.recent_matches[user])))
+            return super().order_inbound(user, likers, ctx)
+
+    pop, pairs = city
+    cfg = SimConfig(days=10, seed=6)
+    rec = Recorder()
+    res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), rec, cfg)
+    assert rec.orders
+    # Every queue handed to the strategy is in arrival order.
+    assert all(o == sorted(o) for o in rec.orders)
+    # A user who matched in today's feed counts as busy when reviewing later that day.
+    feed_matches = {(a, d) for a, b, d in res.matches} | {(b, d) for a, b, d in res.matches}
+    checked = [busy for day, u, busy in rec.busy_snapshots if (u, day) in feed_matches]
+    assert checked and all(b >= 1 for b in checked)
