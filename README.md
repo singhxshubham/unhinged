@@ -42,10 +42,10 @@ The headline metric is **couples who left together**, plus how fairly attention 
 ```bash
 pip install -e ".[dev]"
 pytest
-python -m unhinged.experiment --users 4000 --days 30 --seeds 0 1 2
+python -m unhinged.experiment --users 4000 --days 30 --seeds 0 1 2 3 4 5 6 7 8 9 --jobs 2
 ```
 
-A 4,000-user, 30-day run takes about 15 seconds per strategy per seed.
+A 4,000-user, 30-day run takes about 20 seconds per strategy per seed. `--jobs` runs seeds in parallel. The report shows 95% confidence intervals and each strategy's difference from `--baseline` (default `random`), paired by seed.
 
 ## Limits of v0.1
 
