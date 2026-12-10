@@ -487,3 +487,15 @@ def test_simulation_passes_recent_matches_to_strategies(city):
     a, b, d = res.matches[0]
     if d + 1 < cfg.days:
         assert rec.recent[d + 1][a] >= 1 and rec.recent[d + 1][b] >= 1
+
+
+def test_paced_inbound_orders_busy_users_oldest_first():
+    from unhinged.strategies import PacedInboundStrategy
+
+    p_hat = np.array([[0.0, 0.1, 0.9, 0.5], [0.5] * 4, [0.5] * 4, [0.5] * 4], dtype=np.float32)
+    ctx = _fair_ctx(p_hat, [0.0] * 4)
+    likers = [1, 2, 3]  # oldest first
+    ctx.recent_matches = np.array([1, 0, 0, 0])
+    assert PacedInboundStrategy().order_inbound(0, likers, ctx) == [1, 2, 3]
+    ctx.recent_matches = np.array([0, 0, 0, 0])
+    assert PacedInboundStrategy().order_inbound(0, likers, ctx) == [2, 3, 1]  # best first

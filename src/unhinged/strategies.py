@@ -24,6 +24,9 @@ so strategies only have to rank.
 - paced_busy   viewers with a match in the last 7 days get a random
                (capacity-discounted) feed; best picks go to people who
                are currently dry
+- paced_inbound
+               paced_busy, plus busy users review incoming likes oldest
+               first instead of best first
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -243,6 +246,24 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
         return out
 
 
+class PacedInboundStrategy(PacedBusyStrategy):
+    """paced_busy, plus pacing on the receiving side.
+
+    A user with a match in the last 7 days reviews incoming likes oldest
+    first (the ones closest to expiring) instead of best first. Their best
+    likers wait a few days rather than being reviewed, and usually rejected,
+    while the user is tired from recent matches. Users with no recent match
+    still review best first.
+    """
+
+    name = "paced_inbound"
+
+    def order_inbound(self, user: int, likers: list[int], ctx: RankContext) -> list[int]:
+        if ctx.recent_matches is not None and ctx.recent_matches[user] > 0:
+            return list(likers)  # the queue is kept oldest first
+        return super().order_inbound(user, likers, ctx)
+
+
 class OracleStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, but with the true like odds instead of the model.
 
@@ -273,6 +294,7 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         IntroFloorStrategy,
         PacedMixStrategy,
         PacedBusyStrategy,
+        PacedInboundStrategy,
         OracleStrategy,
     )
 }
