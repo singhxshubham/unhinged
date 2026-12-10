@@ -20,6 +20,10 @@ so strategies only have to rank.
 - intro_floor  reciprocal_capacity, plus one guaranteed introduction a day
                for each starved user, to the viewer with the best mutual
                score for them
+- paced_mix    reciprocal_capacity for 3 of 5 daily slots, random for 2
+- paced_busy   viewers with a match in the last 7 days get a random
+               (capacity-discounted) feed; best picks go to people who
+               are currently dry
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -206,27 +210,36 @@ class PacedMixStrategy(ReciprocalCapacityStrategy):
 
     name = "paced_mix"
     explore = 2  # of the daily feed slots
+    # Known confound: this changes two things at once (only 3 top picks a
+    # day, and 2 random ones). A 3-slot control would separate them.
 
 
 class PacedBusyStrategy(ReciprocalCapacityStrategy):
     """Save the best introductions for people who are currently dry.
 
-    A viewer with a match in the last 7 days already has something going,
-    so today they get an exploratory (random) feed. Viewers with no recent
-    match get the best mutual picks.
+    A viewer with a match in the last 7 days gets an exploratory feed today:
+    random order, still discounted for candidates with full likes queues.
+    Viewers with no recent match get the best mutual picks. This stops
+    mutual ranking from using up everyone's best options in the first days.
+
+    In the simulator a "recent match" is a fatigue proxy, not "something
+    going": matches don't stay open, so it also covers matches that led to a
+    bad date or no date. Inbound likes are not paced (busy users still review
+    their best likers first); that is a possible follow-up, but holding
+    likes back would need an exemption from like expiry.
     """
 
     name = "paced_busy"
 
     def scores(self, ctx: RankContext) -> np.ndarray:
-        mutual = super().scores(ctx)
+        out = super().scores(ctx)  # a new array, safe to edit
         if ctx.recent_matches is None:
-            return mutual
+            return out
         busy = ctx.recent_matches > 0
-        if not busy.any():
-            return mutual
-        out = mutual.copy()
-        out[busy] = ctx.rng.random((int(busy.sum()), mutual.shape[1]), dtype=np.float32)
+        if busy.any():
+            capacity = 1.0 / (1.0 + ctx.pending.astype(np.float32) / ctx.review_cap)
+            noise = ctx.rng.random((int(busy.sum()), out.shape[1]), dtype=np.float32)
+            out[busy] = noise * capacity[None, :]
         return out
 
 

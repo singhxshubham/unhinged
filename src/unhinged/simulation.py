@@ -109,21 +109,22 @@ def select_feed(S: np.ndarray, k: int, explore: int, rng: np.random.Generator) -
     score). Slots that can't be filled hold an index with score -inf, which
     the feed loop skips.
     """
-    n = S.shape[0]
+    n_rows, n_cols = S.shape
     explore = max(0, min(explore, k))
     n_top = k - explore
     if n_top > 0:
-        best = np.argpartition(-S, kth=min(n_top, n) - 1, axis=1)[:, :n_top]
+        best = np.argpartition(-S, kth=min(n_top, n_cols) - 1, axis=1)[:, :n_top]
     else:
-        best = np.zeros((n, 0), dtype=np.int64)
+        best = np.zeros((n_rows, 0), dtype=np.int64)
     if explore == 0:
         return best
     R = np.where(np.isfinite(S), rng.random(S.shape, dtype=np.float32), -np.inf)
-    R[np.arange(n)[:, None], best] = -np.inf  # don't pick the same profile twice
-    rand = np.argpartition(-R, kth=min(explore, n) - 1, axis=1)[:, :explore]
+    R[np.arange(n_rows)[:, None], best] = -np.inf  # don't pick the same profile twice
+    np.negative(R, out=R)
+    rand = np.argpartition(R, kth=min(explore, n_cols) - 1, axis=1)[:, :explore]
     # A random slot with no allowed candidate left could repeat a best pick;
     # point it at a not-allowed (-inf) index instead, which the feed loop skips.
-    empty = ~np.isfinite(np.take_along_axis(R, rand, axis=1))
+    empty = ~np.isfinite(np.take_along_axis(R, rand, axis=1))  # R is negated; inf stays inf
     if empty.any():
         rand[empty] = np.broadcast_to(np.argmin(S, axis=1)[:, None], rand.shape)[empty]
     return np.concatenate([best, rand], axis=1)
