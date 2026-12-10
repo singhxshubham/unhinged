@@ -71,7 +71,7 @@ METRIC_LABELS = {
     "likes_expired_unseen": "Likes expired unseen",
     "gini_likes_received_men": "Gini of likes to men",
     "gini_likes_received_women": "Gini of likes to women",
-    "model_auc": "Like model AUC (out of sample)",
+    "model_auc": "Like model AUC (out of sample; n/a if unused)",
 }
 
 

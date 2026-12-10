@@ -121,10 +121,15 @@ def _decimals(metric: str) -> int:
     return 1 if metric.startswith(("pct_", "matches_per")) else 0
 
 
-def report(per_seed: dict[str, list[dict]], baseline: str) -> str:
+def report(per_seed: dict[str, list[dict]], baseline: str, like_model: str = "logistic") -> str:
     n_seeds = len(next(iter(per_seed.values())))
     names = list(per_seed)
-    parts = [f"Averages over {n_seeds} seed(s):", "", to_markdown(averages(per_seed)), ""]
+    parts = [
+        f"Like model: `{like_model}`. Averages over {n_seeds} seed(s):",
+        "",
+        to_markdown(averages(per_seed)),
+        "",
+    ]
 
     if n_seeds < 2:
         parts.append("Only 1 seed, so no confidence intervals or paired differences (need 2+).")
@@ -178,7 +183,7 @@ def main() -> None:
         strategies.insert(0, args.baseline)
 
     per_seed = run(args.users, args.days, args.seeds, strategies, jobs=args.jobs, like_model=args.like_model)
-    text = report(per_seed, args.baseline)
+    text = report(per_seed, args.baseline, like_model=args.like_model)
     print()
     print(text)
     if args.out:
