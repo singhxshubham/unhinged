@@ -91,3 +91,21 @@ def test_simulation_is_reproducible(city):
     a = run_simulation(pop, pairs, truth, ALL_STRATEGIES["reciprocal_capacity"](), cfg)
     b = run_simulation(pop, pairs, truth, ALL_STRATEGIES["reciprocal_capacity"](), cfg)
     assert a.matches == b.matches and a.dates == b.dates
+
+
+def test_fair_exposure_boosts_starved_candidates_only_where_interest_is_mutual():
+    from unhinged.predictor import UserStats
+    from unhinged.strategies import FairExposureStrategy, RankContext
+
+    p_hat = np.array([[0.0, 0.6, 0.6], [0.6, 0.0, 0.1], [0.6, 0.1, 0.0]], dtype=np.float32)
+    ctx = RankContext(
+        p_hat=p_hat,
+        stats=UserStats.empty(3),
+        pending=np.zeros(3, dtype=np.int32),
+        review_cap=5,
+        rng=np.random.default_rng(0),
+        starvation=np.array([0.0, 0.0, 1.0], dtype=np.float32),  # user 2 is starved
+    )
+    s = FairExposureStrategy().scores(ctx)
+    assert s[0, 2] > s[0, 1]  # same mutual interest, starved candidate ranks higher
+    assert s[0, 2] == pytest.approx(2 * s[0, 1])

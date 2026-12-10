@@ -13,6 +13,9 @@ so strategies only have to rank.
 - reciprocal_capacity
                reciprocal, discounted for candidates already buried in
                unreviewed likes, and inbound likes reviewed best-first
+- fair_exposure
+               reciprocal_capacity, plus a boost for users who have gone
+               days without a match, shown to people likely to like them
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -34,6 +37,8 @@ class RankContext:
     review_cap: int  # inbound likes a user can review per day
     rng: np.random.Generator
     p_true: np.ndarray | None = None  # true like odds, only filled for the oracle
+    # 0 = matched today, 1 = no match for giveup_after_days or longer
+    starvation: np.ndarray | None = None
 
 
 def harmonic_mean(p_ab: np.ndarray, p_ba: np.ndarray) -> np.ndarray:
@@ -105,6 +110,24 @@ class ReciprocalCapacityStrategy(Strategy):
         return sorted(likers, key=lambda liker: -float(ctx.p_hat[user, liker]))
 
 
+class FairExposureStrategy(ReciprocalCapacityStrategy):
+    """Reciprocal plus capacity, with a boost for people who have gone a while without a match.
+
+    The boost multiplies the mutual score, so a starved user is pushed up only
+    in the feeds of people who are likely to like them back. That gives them a
+    real chance instead of more rejections.
+    """
+
+    name = "fair_exposure"
+    boost = 1.0  # a fully starved candidate's score is multiplied by (1 + boost)
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        base = super().scores(ctx)
+        if ctx.starvation is None:
+            return base
+        return base * (1.0 + self.boost * ctx.starvation)[None, :]
+
+
 class OracleStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, but with the true like odds instead of the model.
 
@@ -131,6 +154,7 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         OneSidedStrategy,
         ReciprocalStrategy,
         ReciprocalCapacityStrategy,
+        FairExposureStrategy,
         OracleStrategy,
     )
 }

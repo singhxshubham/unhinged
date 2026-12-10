@@ -186,7 +186,13 @@ def run_simulation(
         if strategy.needs_truth:  # simulation-only upper bound, see OracleStrategy
             p_true = sigmoid(truth.logit - np.float32(cfg.fatigue_per_match) * recent[:, None].astype(np.float32))
         ctx = RankContext(
-            p_hat=p_hat, stats=stats, pending=pending, review_cap=cfg.inbound_review_cap, rng=rng, p_true=p_true
+            p_hat=p_hat,
+            stats=stats,
+            pending=pending,
+            review_cap=cfg.inbound_review_cap,
+            rng=rng,
+            p_true=p_true,
+            starvation=np.clip((day - last_match_day) / cfg.giveup_after_days, 0.0, 1.0).astype(np.float32),
         )
 
         # 1. Feed
