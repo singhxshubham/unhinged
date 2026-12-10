@@ -17,6 +17,9 @@ so strategies only have to rank.
                reciprocal_capacity, plus a boost for users who have gone
                active days without a match, only in feeds of people more
                likely than usual to like them
+- intro_floor  reciprocal_capacity, plus one guaranteed introduction a day
+               for each starved user, to the viewer with the best mutual
+               score for them
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -58,6 +61,14 @@ class Strategy:
     def order_inbound(self, user: int, likers: list[int], ctx: RankContext) -> list[int]:
         """Default: most recent likes first (the list is kept oldest first)."""
         return likers[::-1]
+
+    def reserve(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+        """Optional guaranteed introductions: reserved[v] = candidate or -1.
+
+        S is the masked score matrix (-inf where the viewer may not see the
+        candidate). Default: no reservations.
+        """
+        return None
 
 
 class RandomStrategy(Strategy):
@@ -139,6 +150,42 @@ class FairExposureStrategy(ReciprocalCapacityStrategy):
         return base * lift
 
 
+class IntroFloorStrategy(ReciprocalCapacityStrategy):
+    """Reciprocal plus capacity, plus one guaranteed introduction a day for starved users.
+
+    Every user whose starvation is at least `threshold` (3 active days without
+    a match by default) and whose likes queue has room is placed in one
+    viewer's feed today: the viewer with the best mutual score for them who
+    hasn't already been given an introduction. Most-starved users go first.
+    Each viewer gets at most one reserved slot a day, so no one's feed fills
+    up with introductions.
+    """
+
+    name = "intro_floor"
+    threshold = 0.3
+
+    def reserve(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+        n = S.shape[0]
+        out = np.full(n, -1, dtype=np.int64)
+        if ctx.starvation is None:
+            return None
+        room = ctx.pending < ctx.review_cap
+        starved = np.flatnonzero((ctx.starvation >= self.threshold) & room)
+        if starved.size == 0:
+            return out
+        tie_break = ctx.rng.random(starved.size)
+        order = starved[np.lexsort((tie_break, -ctx.starvation[starved]))]
+        free = np.ones(n, dtype=bool)
+        for c in order:
+            col = np.where(free, S[:, c], -np.inf)
+            v = int(np.argmax(col))
+            if not np.isfinite(col[v]):
+                continue
+            out[v] = c
+            free[v] = False
+        return out
+
+
 class OracleStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, but with the true like odds instead of the model.
 
@@ -166,6 +213,7 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         ReciprocalStrategy,
         ReciprocalCapacityStrategy,
         FairExposureStrategy,
+        IntroFloorStrategy,
         OracleStrategy,
     )
 }

@@ -314,3 +314,50 @@ def test_taste_model_handles_tiny_event_logs(city):
     tm = TasteModel(n_users=pop.size, seed=0).fit_events(v, t, y, stats, pairs)
     assert np.isfinite(tm.w).all() and np.isfinite(tm.b)
     assert np.isfinite(tm.score_new_events(v, t, pairs)).all()
+
+
+def test_apply_reservations_inserts_reserved_candidate():
+    from unhinged.simulation import apply_reservations
+
+    S = np.array([[-np.inf, 0.9, 0.8, 0.1, -np.inf], [0.5, -np.inf, 0.4, 0.3, 0.2]], dtype=np.float32)
+    top = np.array([[1, 2], [0, 2]])
+    applied = apply_reservations(top, S, np.array([3, 4]))
+    assert applied == 2
+    assert set(top[0]) == {1, 3}  # 3 replaced the lowest slot (2)
+    assert set(top[1]) == {0, 4}
+    # Already in the feed: counted, feed unchanged. Not allowed (-inf): ignored.
+    top2 = np.array([[1, 2], [0, 2]])
+    assert apply_reservations(top2, S, np.array([2, -1])) == 1
+    assert set(top2[0]) == {1, 2}
+    assert apply_reservations(top2, S, np.array([0, -1])) == 0
+
+
+def test_intro_floor_gives_each_starved_user_one_distinct_best_viewer():
+    from unhinged.strategies import IntroFloorStrategy
+
+    p_hat = np.full((5, 5), 0.5, dtype=np.float32)
+    ctx = _fair_ctx(p_hat, [0.0, 0.0, 0.0, 1.0, 0.5], pending=[0, 0, 0, 0, 0])
+    S = np.array(
+        [
+            [-np.inf, 0.1, 0.1, 0.9, 0.8],  # viewer 0 is the best match for both 3 and 4
+            [0.1, -np.inf, 0.1, 0.2, 0.7],
+            [0.1, 0.1, -np.inf, 0.3, 0.1],
+            [-np.inf] * 5,
+            [-np.inf] * 5,
+        ],
+        dtype=np.float32,
+    )
+    out = IntroFloorStrategy().reserve(ctx, S)
+    assert out[0] == 3  # most starved goes first and takes the best viewer
+    assert out[1] == 4  # next best free viewer for user 4
+    assert (out[2:] == -1).all()
+    # Unstarved users get nothing; full queues get nothing.
+    ctx_full = _fair_ctx(p_hat, [0.0, 0.0, 0.0, 1.0, 0.5], pending=[0, 0, 0, 5, 5])
+    assert (IntroFloorStrategy().reserve(ctx_full, S) == -1).all()
+
+
+def test_intro_floor_reserves_intros_in_simulation(city):
+    pop, pairs = city
+    cfg = SimConfig(days=10, seed=3)
+    res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["intro_floor"](), cfg)
+    assert res.intros_reserved > 0

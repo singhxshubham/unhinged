@@ -96,7 +96,28 @@ class SimResult:
     stats: UserStats | None = None
     likes_sent: int = 0
     likes_expired: int = 0
+    intros_reserved: int = 0  # feed slots given to a guaranteed introduction
     model_auc: float = float("nan")
+
+
+def apply_reservations(top: np.ndarray, S: np.ndarray, reserved: np.ndarray) -> int:
+    """Put each viewer's reserved candidate into their feed, in place.
+
+    reserved[v] is a candidate index or -1. If the candidate is not already
+    in the viewer's top-k, they replace the lowest-scored slot. Reservations
+    for candidates the viewer may not see (score -inf) are ignored. Returns
+    how many reservations were applied.
+    """
+    applied = 0
+    for v in np.flatnonzero(reserved >= 0):
+        c = int(reserved[v])
+        if not np.isfinite(S[v, c]):
+            continue
+        applied += 1
+        if c in top[v]:
+            continue
+        top[v, int(np.argmin(S[v, top[v]]))] = c
+    return applied
 
 
 def run_simulation(
@@ -221,6 +242,10 @@ def run_simulation(
         candidate = pairs.eligible & ~seen & ~liked.T & active[None, :] & active[:, None]
         S = np.where(candidate, scores, -np.inf).astype(np.float32)
         top = np.argpartition(-S, kth=min(k, n - 1) - 1, axis=1)[:, :k]
+        if not (strategy.needs_model and p_hat is None):
+            reserved = strategy.reserve(ctx, S)
+            if reserved is not None:
+                res.intros_reserved += apply_reservations(top, S, reserved)
 
         viewers = rng.permutation(np.flatnonzero(active))
         for v in viewers:
