@@ -45,7 +45,7 @@ pytest
 python -m unhinged.experiment --users 4000 --days 30 --seeds 0 1 2 3 4 5 6 7 8 9 --jobs 2
 ```
 
-A 4,000-user, 30-day run takes about 20 seconds per strategy per seed. `--jobs` runs seeds in parallel. The report shows 95% confidence intervals and each strategy's difference from `--baseline` (default `random`), paired by seed.
+A 4,000-user, 30-day run takes about 20 seconds per strategy per seed. `--jobs` runs seeds in parallel, but each job needs about 1 GB at 4,000 users (growing with the square of the user count), and on a 2-core machine the speed-up is modest. The report shows 95% confidence intervals and each strategy's difference from `--baseline` (default `random`), paired by seed. `--save-json` keeps the raw per-seed numbers.
 
 ## Limits of v0.1
 
