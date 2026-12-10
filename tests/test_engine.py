@@ -242,7 +242,7 @@ def test_taste_model_does_not_overfit_noise_even_after_retrains(city):
     assert max(losses) <= losses[0] + 0.005
 
 
-def test_taste_model_keeps_cold_users_near_zero(city):
+def test_taste_model_shrinks_cold_users_more_than_busy_ones(city):
     from unhinged.predictor import TasteModel
 
     pop, pairs = city
@@ -273,6 +273,8 @@ def test_taste_model_keeps_cold_users_near_zero(city):
     cold, busy = norms[(counts > 0) & (counts <= 2)], norms[counts >= 50]
     assert cold.size and busy.size
     assert cold.mean() < busy.mean()
+    # Cold users are pulled below their starting size (init norm about 0.1 * sqrt(8) = 0.28).
+    assert cold.mean() < 0.2
 
 
 def test_make_like_model_rejects_unknown_kind():
@@ -282,7 +284,7 @@ def test_make_like_model_rejects_unknown_kind():
         make_like_model("magic", n_users=3)
 
 
-def test_taste_model_in_simulation_is_at_least_as_good_as_logistic(city):
+def test_taste_model_in_simulation_is_not_worse_than_logistic(city):
     pop, pairs = city
     aucs = {}
     for kind in ("logistic", "taste"):
@@ -299,3 +301,16 @@ def test_strategies_without_a_model_report_no_auc(city):
     cfg = SimConfig(days=10, seed=2)
     res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["random"](), cfg)
     assert np.isnan(res.model_auc)
+
+
+def test_taste_model_handles_tiny_event_logs(city):
+    from unhinged.predictor import TasteModel, UserStats
+
+    pop, pairs = city
+    v, t, y = np.array([0, 1, 2]), np.array([3, 4, 5]), np.array([True, False, True])
+    stats = UserStats.empty(pop.size)
+    np.add.at(stats.sent_views, v, 1)
+    np.add.at(stats.recv_views, t, 1)
+    tm = TasteModel(n_users=pop.size, seed=0).fit_events(v, t, y, stats, pairs)
+    assert np.isfinite(tm.w).all() and np.isfinite(tm.b)
+    assert np.isfinite(tm.score_new_events(v, t, pairs)).all()

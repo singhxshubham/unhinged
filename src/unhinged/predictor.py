@@ -158,22 +158,29 @@ class TasteModel(LikeModel):
     - the most recent `val_share` of events is held out for early stopping;
     - the logistic part is fitted on the rest, then the factors learn what it
       misses, starting from the previous fit (warm start);
-    - each user's summed gradient is divided by (their event count + shrink),
-      so users with few events take small steps and stay near zero, falling
-      back to the logistic part (graceful cold start);
+    - the factors carry a Gaussian prior worth `prior` events, and each
+      user's step is scaled by 1 / (their event count + shrink); users with
+      few events stay near zero and fall back to the logistic part (graceful
+      cold start);
     - training stops when held-out log loss stops improving, and the best
       factors are kept, so repeated retrains cannot pile up overfitting.
+
+    Known trade-off: the newest `val_share` of events only decides when to
+    stop and never trains the factors themselves.
     """
 
-    def __init__(self, n_users: int, dims: int = 8, l2_factors: float = 0.02, lr: float = 2.0,
-                 max_epochs: int = 60, min_epochs: int = 10, shrink: float = 20.0, val_share: float = 0.1,
+    MIN_TRAIN_EVENTS = 200
+    MIN_VAL_EVENTS = 50
+
+    def __init__(self, n_users: int, dims: int = 8, prior: float = 5.0, lr: float = 2.0,
+                 max_epochs: int = 100, min_epochs: int = 10, shrink: float = 20.0, val_share: float = 0.1,
                  patience: int = 5, init_scale: float = 0.1, seed: int = 0):
         super().__init__()
         rng = np.random.default_rng(seed)
         # Small but non-zero start: exactly zero is a saddle point for a product of factors.
         self.taste = rng.normal(0, init_scale, (n_users, dims))
         self.appeal = rng.normal(0, init_scale, (n_users, dims))
-        self.l2_factors, self.f_lr, self.max_epochs = l2_factors, lr, max_epochs
+        self.prior, self.f_lr, self.max_epochs = prior, lr, max_epochs
         self.shrink, self.val_share, self.patience, self.min_epochs = shrink, val_share, patience, min_epochs
         self.epochs_run = 0
 
@@ -194,6 +201,13 @@ class TasteModel(LikeModel):
         y = liked.astype(np.float64)
         X = event_features(viewers, targets, liked, stats, pairs)
         cut = int(len(y) * (1 - self.val_share))
+        if cut < self.MIN_TRAIN_EVENTS or len(y) - cut < self.MIN_VAL_EVENTS:
+            # Too little history to hold any out: fit the logistic part on
+            # everything and leave the taste factors as they are.
+            self.fit(X, liked)
+            self.snapshot = stats.copy()
+            self.epochs_run = 0
+            return self
         tr, va = slice(0, cut), slice(cut, None)
 
         self.fit(X[tr], liked[tr])
@@ -214,8 +228,11 @@ class TasteModel(LikeModel):
             err = sigmoid(base_tr + np.einsum("ij,ij->i", tv, at)) - y_tr
             g_taste = self._scatter(v_tr, err, at, n_users)
             g_appeal = self._scatter(t_tr, err, tv, n_users)
-            self.taste -= self.f_lr * (g_taste / v_den + self.l2_factors * self.taste)
-            self.appeal -= self.f_lr * (g_appeal / t_den + self.l2_factors * self.appeal)
+            # Gradient of (summed log loss + prior/2 * |factors|^2), scaled per user by
+            # 1 / (events + shrink). The prior counts like `prior` events pulling to zero,
+            # so a user with one or two events barely moves.
+            self.taste -= self.f_lr * (g_taste + self.prior * self.taste) / v_den
+            self.appeal -= self.f_lr * (g_appeal + self.prior * self.appeal) / t_den
             self.epochs_run += 1
             loss = val_loss()
             if loss < best[0] - 1e-5:
