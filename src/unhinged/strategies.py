@@ -43,6 +43,7 @@ class RankContext:
     p_true: np.ndarray | None = None  # true like odds, only filled for the oracle
     # 0 = just joined or matched today, 1 = no match for giveup_after_days active days or more
     starvation: np.ndarray | None = None
+    recent_matches: np.ndarray | None = None  # matches in the last 7 days, per user
 
 
 def harmonic_mean(p_ab: np.ndarray, p_ba: np.ndarray) -> np.ndarray:
@@ -54,6 +55,7 @@ class Strategy:
     name = "base"
     needs_model = False
     needs_truth = False
+    explore = 0  # daily feed slots filled with random eligible profiles instead of top scores
 
     def scores(self, ctx: RankContext) -> np.ndarray:
         raise NotImplementedError
@@ -194,6 +196,40 @@ class IntroFloorStrategy(ReciprocalCapacityStrategy):
         return out
 
 
+class PacedMixStrategy(ReciprocalCapacityStrategy):
+    """Reciprocal plus capacity for most of the feed, random picks for the rest.
+
+    Mutual ranking front-loads everyone's best options into the first days,
+    after which matches dry up. Mixing `explore` random slots into each
+    day's feed spreads good options over time.
+    """
+
+    name = "paced_mix"
+    explore = 2  # of the daily feed slots
+
+
+class PacedBusyStrategy(ReciprocalCapacityStrategy):
+    """Save the best introductions for people who are currently dry.
+
+    A viewer with a match in the last 7 days already has something going,
+    so today they get an exploratory (random) feed. Viewers with no recent
+    match get the best mutual picks.
+    """
+
+    name = "paced_busy"
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        mutual = super().scores(ctx)
+        if ctx.recent_matches is None:
+            return mutual
+        busy = ctx.recent_matches > 0
+        if not busy.any():
+            return mutual
+        out = mutual.copy()
+        out[busy] = ctx.rng.random((int(busy.sum()), mutual.shape[1]), dtype=np.float32)
+        return out
+
+
 class OracleStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, but with the true like odds instead of the model.
 
@@ -222,6 +258,8 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         ReciprocalCapacityStrategy,
         FairExposureStrategy,
         IntroFloorStrategy,
+        PacedMixStrategy,
+        PacedBusyStrategy,
         OracleStrategy,
     )
 }

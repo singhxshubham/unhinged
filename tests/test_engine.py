@@ -405,3 +405,37 @@ def test_intro_floor_reserves_intros_in_simulation(city):
     res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["intro_floor"](), cfg)
     assert res.intros_reserved > 0
     assert res.intros_liked <= res.intros_shown <= res.intros_reserved
+
+
+def test_select_feed_top_and_random_slots():
+    from unhinged.simulation import select_feed
+
+    rng = np.random.default_rng(0)
+    S = rng.random((50, 50)).astype(np.float32)
+    S[:, 40:] = -np.inf  # not allowed
+    plain = select_feed(S, 5, 0, rng)
+    assert all(set(plain[v]) == set(np.argsort(-S[v])[:5]) for v in range(50))
+    mixed = select_feed(S, 5, 2, rng)
+    for v in range(50):
+        assert len(set(mixed[v])) == 5  # no duplicates
+        assert set(np.argsort(-S[v])[:3]) <= set(mixed[v])  # the 3 best are kept
+        assert np.isfinite(S[v, mixed[v]]).all()  # random picks are allowed candidates
+    # Fewer allowed candidates than slots: the extra slots point at -inf and get skipped.
+    tiny = np.full((2, 6), -np.inf, dtype=np.float32)
+    tiny[0, 1] = 0.5
+    feed = select_feed(tiny, 3, 2, rng)
+    assert 1 in feed[0] and np.isfinite(tiny[0, feed[0]]).sum() == 1
+
+
+def test_paced_busy_gives_recently_matched_viewers_a_random_feed():
+    from unhinged.strategies import PacedBusyStrategy
+
+    p_hat = np.full((3, 3), 0.5, dtype=np.float32)
+    ctx = _fair_ctx(p_hat, [0.0, 0.0, 0.0])
+    ctx.recent_matches = np.array([1, 0, 0])
+    from unhinged.strategies import ReciprocalCapacityStrategy
+
+    paced = PacedBusyStrategy().scores(ctx)
+    plain = ReciprocalCapacityStrategy().scores(ctx)
+    assert np.allclose(paced[1:], plain[1:])
+    assert not np.allclose(paced[0], plain[0])
