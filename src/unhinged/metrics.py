@@ -1,0 +1,95 @@
+"""Outcome metrics. The headline is couples who left together, not engagement."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .population import FEMALE, MALE, Population
+from .simulation import FOUND_SOMEONE, GAVE_UP, SimResult
+
+
+def gini(values: np.ndarray) -> float:
+    """0 = attention spread evenly, close to 1 = a few people get almost all of it."""
+    x = np.sort(np.asarray(values, dtype=np.float64))
+    n = x.size
+    if n == 0 or x.sum() == 0:
+        return 0.0
+    cum = np.cumsum(x)
+    return float((n + 1 - 2 * (cum / cum[-1]).sum()) / n)
+
+
+def _share(mask: np.ndarray, group: np.ndarray) -> float:
+    return float(mask[group].mean()) if group.any() else float("nan")
+
+
+def summarise(res: SimResult, pop: Population) -> dict[str, float]:
+    n = pop.size
+    men, women = pop.gender == MALE, pop.gender == FEMALE
+
+    matched = np.zeros(n, dtype=bool)
+    for a, b, _ in res.matches:
+        matched[a] = matched[b] = True
+    dated = np.zeros(n, dtype=bool)
+    for a, b, _, _ in res.dates:
+        dated[a] = dated[b] = True
+
+    found = res.left_reason == FOUND_SOMEONE
+    gave_up = res.left_reason == GAVE_UP
+    couples = sum(1 for d in res.dates if d[3])
+
+    return {
+        "couples_left_together": couples,
+        "pct_users_found_someone": 100 * float(found.mean()),
+        "pct_men_found_someone": 100 * _share(found, men),
+        "pct_women_found_someone": 100 * _share(found, women),
+        "pct_gave_up": 100 * float(gave_up.mean()),
+        "matches": len(res.matches),
+        "dates": len(res.dates),
+        "pct_men_with_match": 100 * _share(matched, men),
+        "pct_women_with_match": 100 * _share(matched, women),
+        "pct_men_with_date": 100 * _share(dated, men),
+        "matches_per_100_likes": 100 * len(res.matches) / max(res.likes_sent, 1),
+        "likes_expired_unseen": res.likes_expired,
+        "gini_likes_received_men": gini(res.stats.recv_likes[men]),
+        "gini_likes_received_women": gini(res.stats.recv_likes[women]),
+        "model_auc": res.model_auc,
+    }
+
+
+METRIC_LABELS = {
+    "couples_left_together": "Couples who left together",
+    "pct_users_found_someone": "% users who found someone",
+    "pct_men_found_someone": "% men who found someone",
+    "pct_women_found_someone": "% women who found someone",
+    "pct_gave_up": "% users who gave up",
+    "matches": "Matches",
+    "dates": "Dates",
+    "pct_men_with_match": "% men with 1+ match",
+    "pct_women_with_match": "% women with 1+ match",
+    "pct_men_with_date": "% men with 1+ date",
+    "matches_per_100_likes": "Matches per 100 likes",
+    "likes_expired_unseen": "Likes expired unseen",
+    "gini_likes_received_men": "Gini of likes to men",
+    "gini_likes_received_women": "Gini of likes to women",
+    "model_auc": "Like model AUC (out of sample)",
+}
+
+
+def to_markdown(rows: dict[str, dict[str, float]]) -> str:
+    """rows: strategy name -> summary. Metrics as rows, strategies as columns."""
+    names = list(rows)
+    lines = ["| Metric | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    for key, label in METRIC_LABELS.items():
+        cells = []
+        for name in names:
+            v = rows[name][key]
+            if isinstance(v, float) and np.isnan(v):
+                cells.append("n/a")
+            elif key.startswith(("pct_", "matches_per")):
+                cells.append(f"{v:.1f}")
+            elif key.startswith(("gini", "model")):
+                cells.append(f"{v:.2f}")
+            else:
+                cells.append(f"{int(v):,}")
+        lines.append(f"| {label} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)

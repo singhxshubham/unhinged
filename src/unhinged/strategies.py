@@ -1,0 +1,136 @@
+"""Ranking strategies: which profiles each user sees today, and in what order
+they review the people who already liked them.
+
+Each strategy returns a score matrix [viewer, candidate]; higher is shown
+first. The simulator applies eligibility, already-seen and active-user masks,
+so strategies only have to rank.
+
+- random       baseline, no intelligence
+- popularity   shows the most-liked profiles to everyone (the engagement
+               trap: aspirational profiles that rarely like you back)
+- one_sided    P(viewer likes candidate): what a plain recommender optimises
+- reciprocal   harmonic mean of P(v likes c) and P(c likes v)
+- reciprocal_capacity
+               reciprocal, discounted for candidates already buried in
+               unreviewed likes, and inbound likes reviewed best-first
+- oracle       reciprocal_capacity with the true like odds (simulation-only
+               upper bound)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .predictor import UserStats
+
+
+@dataclass
+class RankContext:
+    p_hat: np.ndarray | None  # model's P(viewer likes candidate), (N, N)
+    stats: UserStats
+    pending: np.ndarray  # unreviewed inbound likes per user
+    review_cap: int  # inbound likes a user can review per day
+    rng: np.random.Generator
+    p_true: np.ndarray | None = None  # true like odds, only filled for the oracle
+
+
+def harmonic_mean(p_ab: np.ndarray, p_ba: np.ndarray) -> np.ndarray:
+    """Mutual-interest score. Near zero if either side is unlikely to be interested."""
+    return 2 * p_ab * p_ba / (p_ab + p_ba + 1e-9)
+
+
+class Strategy:
+    name = "base"
+    needs_model = False
+    needs_truth = False
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        raise NotImplementedError
+
+    def order_inbound(self, user: int, likers: list[int], ctx: RankContext) -> list[int]:
+        """Default: most recent likes first (the list is kept oldest first)."""
+        return likers[::-1]
+
+
+class RandomStrategy(Strategy):
+    name = "random"
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        n = ctx.pending.shape[0]
+        return ctx.rng.random((n, n), dtype=np.float32)
+
+
+class PopularityStrategy(Strategy):
+    name = "popularity"
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        n = ctx.pending.shape[0]
+        pop = ctx.stats.popularity().astype(np.float32)
+        noise = ctx.rng.random((n, n), dtype=np.float32) * 1e-3
+        return pop[None, :] + noise
+
+
+class OneSidedStrategy(Strategy):
+    name = "one_sided"
+    needs_model = True
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        return ctx.p_hat
+
+
+class ReciprocalStrategy(Strategy):
+    name = "reciprocal"
+    needs_model = True
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        return harmonic_mean(ctx.p_hat, ctx.p_hat.T)
+
+
+class ReciprocalCapacityStrategy(Strategy):
+    name = "reciprocal_capacity"
+    needs_model = True
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        mutual = harmonic_mean(ctx.p_hat, ctx.p_hat.T)
+        # A candidate with a long unreviewed queue probably won't see a new
+        # like in time, so showing them adds rejection without adding matches.
+        capacity = 1.0 / (1.0 + ctx.pending.astype(np.float32) / ctx.review_cap)
+        return mutual * capacity[None, :]
+
+    def order_inbound(self, user: int, likers: list[int], ctx: RankContext) -> list[int]:
+        if ctx.p_hat is None:
+            return super().order_inbound(user, likers, ctx)
+        return sorted(likers, key=lambda liker: -float(ctx.p_hat[user, liker]))
+
+
+class OracleStrategy(ReciprocalCapacityStrategy):
+    """Reciprocal plus capacity, but with the true like odds instead of the model.
+
+    Impossible in a real app. It exists to show how much a better like model
+    could add on top of the same ranking logic.
+    """
+
+    name = "oracle"
+    needs_model = False
+    needs_truth = True
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        return super().scores(RankContext(**{**ctx.__dict__, "p_hat": ctx.p_true}))
+
+    def order_inbound(self, user: int, likers: list[int], ctx: RankContext) -> list[int]:
+        return sorted(likers, key=lambda liker: -float(ctx.p_true[user, liker]))
+
+
+ALL_STRATEGIES: dict[str, type[Strategy]] = {
+    cls.name: cls
+    for cls in (
+        RandomStrategy,
+        PopularityStrategy,
+        OneSidedStrategy,
+        ReciprocalStrategy,
+        ReciprocalCapacityStrategy,
+        OracleStrategy,
+    )
+}

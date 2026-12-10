@@ -1,0 +1,247 @@
+"""Day-by-day market simulator.
+
+Each simulated day:
+1. Feed: every active user gets up to `feed_size` profiles chosen by the
+   strategy, and likes or passes on each (ground truth decides).
+2. Likes: a like goes into the other person's "Likes You" queue, unless they
+   already liked back, which makes an instant match.
+3. Review: every user reviews at most `inbound_review_cap` queued likes per
+   day. Likes older than `like_expiry_days` expire unseen. This is where the
+   3:1 gender ratio bites: women's queues overflow.
+4. Matches can turn into a date; a date can go well, and then both people
+   leave the app together (good churn).
+5. Users who go `giveup_after_days` without a match may quit (bad churn).
+
+Ground truth uses hidden attractiveness and taste. The strategies only get
+what the like model learns from logged decisions.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .filters import PairData
+from .population import MALE, Population
+from .predictor import LikeModel, UserStats, auc, event_features, sigmoid
+from .strategies import RankContext, Strategy
+
+STILL_ACTIVE, FOUND_SOMEONE, GAVE_UP = 0, 1, 2
+
+
+@dataclass
+class SimConfig:
+    days: int = 30
+    feed_size: int = 5
+    inbound_review_cap: int = 5
+    like_expiry_days: int = 7
+    warmup_days: int = 3
+    retrain_every: int = 5
+    fatigue_per_match: float = 0.15  # each match in the last 7 days lowers like odds
+    giveup_after_days: int = 10
+    giveup_prob: float = 0.08
+    male_like_rate: float = 0.45  # share of shown profiles men like (Tinder-style data)
+    female_like_rate: float = 0.15
+    seed: int = 0
+
+
+class GroundTruth:
+    """Hidden 'real world' behaviour, used only by the simulator."""
+
+    def __init__(self, pop: Population, pairs: PairData, cfg: SimConfig):
+        taste_fit = (pop.taste @ pop.traits.T).astype(np.float32)  # [viewer, candidate]
+        core = (
+            1.1 * pop.attractiveness[None, :].astype(np.float32)
+            + 1.0 * taste_fit
+            - 0.6 * pairs.soft_mismatch
+            - 0.03 * pairs.km
+            - 0.08 * pairs.age_gap
+        ).astype(np.float32)
+        base = np.zeros(pop.size, dtype=np.float32)
+        for g, target in ((MALE, cfg.male_like_rate), (1 - MALE, cfg.female_like_rate)):
+            rows = pop.gender == g
+            base[rows] = _calibrate(core[rows][pairs.eligible[rows]], target)
+        self.logit = core + base[:, None]
+        # Chemistry on a date depends on taste both ways, not on looks.
+        self.chemistry = 0.5 * (taste_fit + taste_fit.T)
+
+    def like_prob(self, v: int, c: int, recent_matches: int, fatigue: float) -> float:
+        return float(sigmoid(self.logit[v, c] - fatigue * recent_matches))
+
+
+def _calibrate(core: np.ndarray, target: float) -> float:
+    """Find the intercept that makes the mean like probability equal target."""
+    if core.size == 0:
+        return 0.0
+    lo, hi = -20.0, 20.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if sigmoid(core + mid).mean() < target:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+@dataclass
+class SimResult:
+    strategy: str
+    config: SimConfig
+    matches: list[tuple[int, int, int]] = field(default_factory=list)  # (a, b, day)
+    dates: list[tuple[int, int, int, bool]] = field(default_factory=list)  # (a, b, day, went_well)
+    left_reason: np.ndarray | None = None
+    left_day: np.ndarray | None = None
+    stats: UserStats | None = None
+    likes_sent: int = 0
+    likes_expired: int = 0
+    model_auc: float = float("nan")
+
+
+def run_simulation(
+    pop: Population, pairs: PairData, truth: GroundTruth, strategy: Strategy, cfg: SimConfig
+) -> SimResult:
+    rng = np.random.default_rng(cfg.seed)
+    n = pop.size
+    k = cfg.feed_size
+
+    active = np.ones(n, dtype=bool)
+    seen = np.zeros((n, n), dtype=bool)
+    liked = np.zeros((n, n), dtype=bool)
+    inbound: list[list[tuple[int, int]]] = [[] for _ in range(n)]  # (liker, day), oldest first
+    stats = UserStats.empty(n)
+    ev_v: list[int] = []
+    ev_t: list[int] = []
+    ev_y: list[bool] = []
+    match_days: list[list[int]] = [[] for _ in range(n)]
+    last_match_day = np.zeros(n, dtype=np.int32)
+    recent = np.zeros(n, dtype=np.int32)
+
+    res = SimResult(strategy=strategy.name, config=cfg)
+    res.left_reason = np.zeros(n, dtype=np.int8)
+    res.left_day = np.full(n, -1, dtype=np.int32)
+
+    model = LikeModel()
+    fitted_on = 0
+    p_hat = None
+
+    def leave(u: int, reason: int, day: int) -> None:
+        if active[u]:
+            active[u] = False
+            res.left_reason[u] = reason
+            res.left_day[u] = day
+
+    def decide(v: int, c: int) -> bool:
+        p = truth.like_prob(v, c, int(recent[v]), cfg.fatigue_per_match)
+        y = bool(rng.random() < p)
+        seen[v, c] = True
+        stats.sent_views[v] += 1
+        stats.recv_views[c] += 1
+        if y:
+            stats.sent_likes[v] += 1
+            stats.recv_likes[c] += 1
+            liked[v, c] = True
+        ev_v.append(v)
+        ev_t.append(c)
+        ev_y.append(y)
+        return y
+
+    def make_match(a: int, b: int, day: int) -> None:
+        res.matches.append((a, b, day))
+        for u in (a, b):
+            match_days[u].append(day)
+            last_match_day[u] = day
+            recent[u] += 1
+        seen[a, b] = seen[b, a] = True
+        p_ab = sigmoid(truth.logit[a, b])
+        p_ba = sigmoid(truth.logit[b, a])
+        if rng.random() < 0.1 + 0.4 * np.sqrt(p_ab * p_ba):
+            # About 1 in 5 dates goes well enough to leave together; more with real chemistry.
+            went_well = bool(rng.random() < sigmoid(1.5 * truth.chemistry[a, b] - 2.0))
+            res.dates.append((a, b, day, went_well))
+            if went_well:
+                leave(a, FOUND_SOMEONE, day)
+                leave(b, FOUND_SOMEONE, day)
+
+    for day in range(cfg.days):
+        # Matches older than 7 days stop counting towards fatigue.
+        for u in range(n):
+            if match_days[u] and day - match_days[u][0] >= 7:
+                match_days[u] = [d for d in match_days[u] if day - d < 7]
+                recent[u] = len(match_days[u])
+
+        # Retrain the like model on everything logged so far.
+        if day >= cfg.warmup_days and (day - cfg.warmup_days) % cfg.retrain_every == 0 and ev_y:
+            v_arr, t_arr, y_arr = np.array(ev_v), np.array(ev_t), np.array(ev_y)
+            if model.fitted and len(y_arr) > fitted_on:  # out-of-sample check on new events
+                new = slice(fitted_on, None)
+                X_new = event_features(v_arr[new], t_arr[new], y_arr[new], stats, pairs)
+                res.model_auc = auc(y_arr[new], model.predict_rows(X_new))
+            model.fit(event_features(v_arr, t_arr, y_arr, stats, pairs), y_arr)
+            fitted_on = len(y_arr)
+        p_hat = model.predict_matrix(stats, pairs) if model.fitted else None
+
+        pending = np.array([len(q) for q in inbound], dtype=np.int32)
+        p_true = None
+        if strategy.needs_truth:  # simulation-only upper bound, see OracleStrategy
+            p_true = sigmoid(truth.logit - np.float32(cfg.fatigue_per_match) * recent[:, None].astype(np.float32))
+        ctx = RankContext(
+            p_hat=p_hat, stats=stats, pending=pending, review_cap=cfg.inbound_review_cap, rng=rng, p_true=p_true
+        )
+
+        # 1. Feed
+        if strategy.needs_model and p_hat is None:
+            scores = rng.random((n, n), dtype=np.float32)
+        else:
+            scores = strategy.scores(ctx)
+        candidate = pairs.eligible & ~seen & ~liked.T & active[None, :] & active[:, None]
+        S = np.where(candidate, scores, -np.inf).astype(np.float32)
+        top = np.argpartition(-S, kth=min(k, n - 1) - 1, axis=1)[:, :k]
+
+        viewers = rng.permutation(np.flatnonzero(active))
+        for v in viewers:
+            for c in top[v][np.argsort(-S[v, top[v]])]:
+                if not np.isfinite(S[v, c]) or not (active[v] and active[c]) or seen[v, c]:
+                    continue
+                if decide(v, c):
+                    res.likes_sent += 1
+                    if liked[c, v]:
+                        inbound[v] = [(l, d) for l, d in inbound[v] if l != c]
+                        make_match(v, c, day)
+                    else:
+                        inbound[c].append((v, day))
+
+        # 2. Review inbound likes
+        for u in rng.permutation(np.flatnonzero(active)):
+            if not active[u]:
+                continue
+            queue = []
+            for liker, d in inbound[u]:
+                if not active[liker] or seen[u, liker]:
+                    continue
+                if day - d >= cfg.like_expiry_days:
+                    res.likes_expired += 1
+                    continue
+                queue.append((liker, d))
+            if not queue:
+                inbound[u] = []
+                continue
+            when = dict(queue)
+            ordered = strategy.order_inbound(u, [l for l, _ in queue], ctx)
+            reviewed = set()
+            for liker in ordered[: cfg.inbound_review_cap]:
+                if not (active[u] and active[liker]):
+                    break
+                reviewed.add(liker)
+                if decide(u, liker):
+                    make_match(u, liker, day)
+            inbound[u] = [(l, when[l]) for l, _ in queue if l not in reviewed]
+
+        # 3. Bad churn: long stretches with no match
+        quiet = active & (day - last_match_day >= cfg.giveup_after_days)
+        for u in np.flatnonzero(quiet):
+            if rng.random() < cfg.giveup_prob:
+                leave(u, GAVE_UP, day)
+
+    res.stats = stats
+    return res

@@ -2,10 +2,17 @@
 
 A dating app for India that aims to beat Hinge by getting people to real dates, not by keeping them swiping.
 
+## Mission (decided by Shubham, Dec 2026)
+
+- Success = people leave the app together and live happily ever after. Every design choice is judged against that, not time on app or revenue per user.
+- Break the incumbent money game: their revenue comes from keeping people searching and paying for visibility, not from couples forming.
+- Launch: Bangalore first.
+- Audience: young people who want something serious (long-term or marriage-minded), not casual.
+
 ## Status
 
 - Research phase done. Full report: `docs/research/dating-app-algorithms-report.md`. Source notes: `docs/research/notes/`.
-- No code yet. MVP scope, tech stack and launch city are still open decisions (see below).
+- Building v0.1: matching engine plus a simulated Bangalore market in Python (`src/unhinged/`), to compare ranking strategies before building app screens.
 
 ## What the research says (read the report for sources)
 
@@ -25,8 +32,7 @@ A dating app for India that aims to beat Hinge by getting people to real dates, 
 
 ## Open decisions
 
-- Launch city and first user group
-- MVP feature set
+- MVP feature set (current step: matching engine plus market simulator in Python, before any app screens)
 - Tech stack (mobile vs web first, backend, data pipeline)
 - Business model and pricing
 
