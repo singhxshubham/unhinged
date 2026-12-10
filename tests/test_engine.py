@@ -93,19 +93,75 @@ def test_simulation_is_reproducible(city):
     assert a.matches == b.matches and a.dates == b.dates
 
 
-def test_fair_exposure_boosts_starved_candidates_only_where_interest_is_mutual():
+def _fair_ctx(p_hat, starvation, pending=None):
     from unhinged.predictor import UserStats
-    from unhinged.strategies import FairExposureStrategy, RankContext
+    from unhinged.strategies import RankContext
 
-    p_hat = np.array([[0.0, 0.6, 0.6], [0.6, 0.0, 0.1], [0.6, 0.1, 0.0]], dtype=np.float32)
-    ctx = RankContext(
+    p_hat = np.asarray(p_hat, dtype=np.float32)
+    n = p_hat.shape[0]
+    return RankContext(
         p_hat=p_hat,
-        stats=UserStats.empty(3),
-        pending=np.zeros(3, dtype=np.int32),
+        stats=UserStats.empty(n),  # like rate 1/3 for everyone
+        pending=np.zeros(n, dtype=np.int32) if pending is None else np.asarray(pending, dtype=np.int32),
         review_cap=5,
         rng=np.random.default_rng(0),
-        starvation=np.array([0.0, 0.0, 1.0], dtype=np.float32),  # user 2 is starved
+        starvation=np.asarray(starvation, dtype=np.float32),
     )
-    s = FairExposureStrategy().scores(ctx)
-    assert s[0, 2] > s[0, 1]  # same mutual interest, starved candidate ranks higher
-    assert s[0, 2] == pytest.approx(2 * s[0, 1])
+
+
+def test_fair_exposure_lifts_starved_candidate_the_viewer_is_into():
+    from unhinged.strategies import FairExposureStrategy
+
+    p_hat = [[0.0, 0.6, 0.6], [0.6, 0.0, 0.1], [0.6, 0.1, 0.0]]
+    s = FairExposureStrategy().scores(_fair_ctx(p_hat, [0.0, 0.0, 1.0]))
+    assert s[0, 2] > s[0, 1]
+    assert s[0, 2] == pytest.approx(2 * s[0, 1], rel=0.01)
+
+
+def test_fair_exposure_does_not_lift_where_viewer_is_not_interested():
+    from unhinged.strategies import FairExposureStrategy
+
+    # Candidate 1: unstarved, mutual 0.5. Candidate 2: starved, but viewer 0
+    # is unlikely to like them (0.1, below the viewer's usual 1/3).
+    p_hat = [[0.0, 0.5, 0.1], [0.5, 0.0, 0.0], [0.9, 0.0, 0.0]]
+    s = FairExposureStrategy().scores(_fair_ctx(p_hat, [0.0, 0.0, 1.0]))
+    assert s[0, 2] < s[0, 1]
+
+
+def test_fair_exposure_respects_full_queues():
+    from unhinged.strategies import FairExposureStrategy, ReciprocalCapacityStrategy
+
+    p_hat = [[0.0, 0.6, 0.6], [0.6, 0.0, 0.1], [0.6, 0.1, 0.0]]
+    ctx = _fair_ctx(p_hat, [0.0, 0.0, 1.0], pending=[0, 0, 5])  # candidate 2's queue is full
+    fair = FairExposureStrategy().scores(ctx)
+    plain = ReciprocalCapacityStrategy().scores(ctx)
+    assert fair[0, 2] == pytest.approx(plain[0, 2])
+
+
+def test_starvation_counts_active_unmatched_days(city):
+    from unhinged.strategies import RandomStrategy
+
+    class Recorder(RandomStrategy):
+        def __init__(self):
+            self.starvation, self.views = [], []
+
+        def scores(self, ctx):
+            self.starvation.append(ctx.starvation.copy())
+            self.views.append(ctx.stats.sent_views.copy())
+            return super().scores(ctx)
+
+    pop, pairs = city
+    cfg = SimConfig(days=6, seed=4)
+    rec = Recorder()
+    res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), rec, cfg)
+    matched = {u for a, b, _ in res.matches for u in (a, b)}
+    assert not rec.starvation[0].any()
+    for d in range(1, cfg.days):
+        assert (rec.starvation[d] <= d / cfg.giveup_after_days + 1e-6).all()
+    # Someone who never matched and acted on every day so far is at d / giveup.
+    acted_every_day = np.all([rec.views[d + 1] > rec.views[d] for d in range(cfg.days - 1)], axis=0)
+    never = np.array([u not in matched for u in range(pop.size)])
+    users = np.flatnonzero(acted_every_day & never & (res.left_reason == 0))
+    assert users.size > 0
+    d = cfg.days - 1
+    assert np.allclose(rec.starvation[d][users], (d) / cfg.giveup_after_days)

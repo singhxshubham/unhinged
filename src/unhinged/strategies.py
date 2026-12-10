@@ -15,7 +15,8 @@ so strategies only have to rank.
                unreviewed likes, and inbound likes reviewed best-first
 - fair_exposure
                reciprocal_capacity, plus a boost for users who have gone
-               days without a match, shown to people likely to like them
+               active days without a match, only in feeds of people more
+               likely than usual to like them
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .predictor import UserStats
+from .predictor import UserStats, sigmoid
 
 
 @dataclass
@@ -113,19 +114,28 @@ class ReciprocalCapacityStrategy(Strategy):
 class FairExposureStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, with a boost for people who have gone a while without a match.
 
-    The boost multiplies the mutual score, so a starved user is pushed up only
-    in the feeds of people who are likely to like them back. That gives them a
-    real chance instead of more rejections.
+    Starvation counts active days since the last match (0 to 1). The boost is
+    gated twice:
+    - on the viewer: only where the viewer is more likely than their own
+      usual like rate to like the starved person, because that is the like the
+      starved person needs;
+    - on the candidate: only while they still have room in their likes queue,
+      so the boost never undoes the capacity discount.
     """
 
     name = "fair_exposure"
-    boost = 1.0  # a fully starved candidate's score is multiplied by (1 + boost)
+    boost = 1.0  # a fully starved candidate's score is at most multiplied by (1 + boost)
+    gate_width = 0.05  # softness of the viewer-interest gate
 
     def scores(self, ctx: RankContext) -> np.ndarray:
         base = super().scores(ctx)
         if ctx.starvation is None:
             return base
-        return base * (1.0 + self.boost * ctx.starvation)[None, :]
+        like_rate = ctx.stats.like_rate().astype(np.float32)
+        interest = sigmoid((ctx.p_hat - like_rate[:, None]) / self.gate_width).astype(np.float32)
+        has_room = (ctx.pending < ctx.review_cap).astype(np.float32)
+        lift = 1.0 + self.boost * (ctx.starvation * has_room)[None, :] * interest
+        return base * lift
 
 
 class OracleStrategy(ReciprocalCapacityStrategy):

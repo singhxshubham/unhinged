@@ -116,6 +116,10 @@ def run_simulation(
     match_days: list[list[int]] = [[] for _ in range(n)]
     last_match_day = np.zeros(n, dtype=np.int32)
     recent = np.zeros(n, dtype=np.int32)
+    # Days a user was active (sent or reviewed at least one like) since their
+    # last match. Dormant days don't count, so inactivity is never rewarded.
+    active_days_unmatched = np.zeros(n, dtype=np.int32)
+    matched_today = np.zeros(n, dtype=bool)
 
     res = SimResult(strategy=strategy.name, config=cfg)
     res.left_reason = np.zeros(n, dtype=np.int8)
@@ -152,6 +156,8 @@ def run_simulation(
             match_days[u].append(day)
             last_match_day[u] = day
             recent[u] += 1
+            active_days_unmatched[u] = 0
+            matched_today[u] = True
         seen[a, b] = seen[b, a] = True
         p_ab = sigmoid(truth.logit[a, b])
         p_ba = sigmoid(truth.logit[b, a])
@@ -192,8 +198,11 @@ def run_simulation(
             review_cap=cfg.inbound_review_cap,
             rng=rng,
             p_true=p_true,
-            starvation=np.clip((day - last_match_day) / cfg.giveup_after_days, 0.0, 1.0).astype(np.float32),
+            starvation=np.clip(active_days_unmatched / cfg.giveup_after_days, 0.0, 1.0).astype(np.float32),
         )
+
+        views_at_start = stats.sent_views.copy()
+        matched_today[:] = False
 
         # 1. Feed
         if strategy.needs_model and p_hat is None:
@@ -242,6 +251,9 @@ def run_simulation(
                 if decide(u, liker):
                     make_match(u, liker, day)
             inbound[u] = [(l, when[l]) for l, _ in queue if l not in reviewed]
+
+        acted = active & (stats.sent_views > views_at_start)
+        active_days_unmatched[acted & ~matched_today] += 1
 
         # 3. Bad churn: long stretches with no match
         quiet = active & (day - last_match_day >= cfg.giveup_after_days)
