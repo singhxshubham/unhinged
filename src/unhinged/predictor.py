@@ -96,8 +96,24 @@ class LikeModel:
     def predict_rows(self, X: np.ndarray) -> np.ndarray:
         return sigmoid(((X - self.mean) / self.std) @ self.w + self.b)
 
+    def fit_events(
+        self, viewers: np.ndarray, targets: np.ndarray, liked: np.ndarray, stats: UserStats, pairs: PairData
+    ) -> "LikeModel":
+        return self.fit(event_features(viewers, targets, liked, stats, pairs), liked)
+
+    def predict_events(
+        self, viewers: np.ndarray, targets: np.ndarray, liked: np.ndarray, stats: UserStats, pairs: PairData
+    ) -> np.ndarray:
+        return self.predict_rows(event_features(viewers, targets, liked, stats, pairs))
+
+    def _base_logit_rows(self, X: np.ndarray) -> np.ndarray:
+        return ((X - self.mean) / self.std) @ self.w + self.b
+
     def predict_matrix(self, stats: UserStats, pairs: PairData) -> np.ndarray:
         """P(viewer likes candidate) for every pair, as float32 (N, N)."""
+        return sigmoid(self._base_logit_matrix(stats, pairs))
+
+    def _base_logit_matrix(self, stats: UserStats, pairs: PairData) -> np.ndarray:
         w = self.w / self.std
         b = self.b - float(np.sum(self.mean * w))
         logit = np.full(pairs.km.shape, b, dtype=np.float32)
@@ -107,7 +123,70 @@ class LikeModel:
         logit += np.float32(w[3]) * pairs.km
         logit += np.float32(w[4]) * pairs.soft_mismatch
         logit += np.float32(w[5]) * pairs.same_intent
-        return sigmoid(logit)
+        return logit
+
+
+class TasteModel(LikeModel):
+    """Logistic model plus learned per-user taste (collaborative filtering).
+
+    Each user gets two small vectors: `taste` (what they are drawn to, learned
+    from who they like) and `appeal` (what they offer, learned from who likes
+    them). P(v likes c) = sigmoid(logistic part + taste[v] . appeal[c]).
+
+    The logistic part is fitted first; the factors then learn what it misses.
+    Users with little history keep factors near zero and fall back to the
+    logistic part, so cold start degrades gracefully.
+    """
+
+    def __init__(self, n_users: int, dims: int = 8, l2_factors: float = 0.02, lr: float = 0.5,
+                 epochs: int = 80, seed: int = 0):
+        super().__init__()
+        rng = np.random.default_rng(seed)
+        self.taste = rng.normal(0, 0.05, (n_users, dims))
+        self.appeal = rng.normal(0, 0.05, (n_users, dims))
+        self.l2_factors, self.f_lr, self.epochs = l2_factors, lr, epochs
+
+    def fit_events(self, viewers, targets, liked, stats, pairs) -> "TasteModel":
+        X = event_features(viewers, targets, liked, stats, pairs)
+        self.fit(X, liked)
+        base = self._base_logit_rows(X)
+        y = liked.astype(np.float64)
+        n_users = self.taste.shape[0]
+        # Normalise each user's gradient by how many events they have, so busy
+        # users don't get huge steps and quiet users still move.
+        v_count = np.maximum(np.bincount(viewers, minlength=n_users), 1)[:, None]
+        t_count = np.maximum(np.bincount(targets, minlength=n_users), 1)[:, None]
+        for _ in range(self.epochs):  # warm-started from the previous fit
+            tv, at = self.taste[viewers], self.appeal[targets]
+            err = sigmoid(base + np.einsum("ij,ij->i", tv, at)) - y
+            g_taste = np.zeros_like(self.taste)
+            g_appeal = np.zeros_like(self.appeal)
+            np.add.at(g_taste, viewers, err[:, None] * at)
+            np.add.at(g_appeal, targets, err[:, None] * tv)
+            self.taste -= self.f_lr * (g_taste / v_count + self.l2_factors * self.taste)
+            self.appeal -= self.f_lr * (g_appeal / t_count + self.l2_factors * self.appeal)
+        return self
+
+    def predict_events(self, viewers, targets, liked, stats, pairs) -> np.ndarray:
+        X = event_features(viewers, targets, liked, stats, pairs)
+        dot = np.einsum("ij,ij->i", self.taste[viewers], self.appeal[targets])
+        return sigmoid(self._base_logit_rows(X) + dot)
+
+    def predict_matrix(self, stats: UserStats, pairs: PairData) -> np.ndarray:
+        logit = self._base_logit_matrix(stats, pairs)
+        logit += (self.taste @ self.appeal.T).astype(np.float32)
+        return sigmoid(logit).astype(np.float32)
+
+
+LIKE_MODELS = {"logistic", "taste"}
+
+
+def make_like_model(kind: str, n_users: int, seed: int = 0) -> LikeModel:
+    if kind == "logistic":
+        return LikeModel()
+    if kind == "taste":
+        return TasteModel(n_users=n_users, seed=seed)
+    raise ValueError(f"unknown like model {kind!r}; choose from {sorted(LIKE_MODELS)}")
 
 
 def auc(y_true: np.ndarray, scores: np.ndarray) -> float:

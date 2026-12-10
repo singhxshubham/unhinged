@@ -175,3 +175,49 @@ def test_starvation_counts_active_unmatched_days(city):
     # A user who matched has a reset counter the next day.
     u, d = next((u, d) for u, d in first_match.items() if d + 1 < cfg.days and res.left_day[u] == -1)
     assert rec.starvation[d + 1][u] == pytest.approx(0.0)
+
+
+def test_taste_model_learns_hidden_low_rank_taste(city):
+    from unhinged.predictor import LikeModel, TasteModel, UserStats
+
+    pop, pairs = city
+    rng = np.random.default_rng(5)
+    n = pop.size
+    taste, traits = rng.normal(size=(n, 3)), rng.normal(size=(n, 3))
+    v = rng.integers(0, n, 40000)
+    t = rng.integers(0, n, 40000)
+    keep = v != t
+    v, t = v[keep], t[keep]
+    y = rng.random(v.size) < 1 / (1 + np.exp(-1.5 * np.einsum("ij,ij->i", taste[v], traits[t])))
+    stats = UserStats.empty(n)
+    np.add.at(stats.sent_views, v, 1)
+    np.add.at(stats.recv_views, t, 1)
+    np.add.at(stats.sent_likes, v, y)
+    np.add.at(stats.recv_likes, t, y)
+
+    train, test = slice(0, 30000), slice(30000, None)
+    plain = LikeModel().fit_events(v[train], t[train], y[train], stats, pairs)
+    tm = TasteModel(n_users=n, epochs=200, seed=0).fit_events(v[train], t[train], y[train], stats, pairs)
+    auc_plain = auc(y[test], plain.predict_events(v[test], t[test], y[test], stats, pairs))
+    auc_taste = auc(y[test], tm.predict_events(v[test], t[test], y[test], stats, pairs))
+    assert auc_taste > auc_plain + 0.1
+    # The full matrix is well formed
+    m = tm.predict_matrix(stats, pairs)
+    assert m.shape == (n, n)
+    assert 0 <= m.min() and m.max() <= 1
+
+
+def test_make_like_model_rejects_unknown_kind():
+    from unhinged.predictor import make_like_model
+
+    with pytest.raises(ValueError):
+        make_like_model("magic", n_users=3)
+
+
+@pytest.mark.parametrize("name", ["reciprocal_capacity", "fair_exposure"])
+def test_simulation_runs_with_taste_model(city, name):
+    pop, pairs = city
+    cfg = SimConfig(days=10, seed=2, like_model="taste")
+    truth = GroundTruth(pop, pairs, cfg)
+    res = run_simulation(pop, pairs, truth, ALL_STRATEGIES[name](), cfg)
+    assert len(res.matches) > 0

@@ -19,6 +19,7 @@ import numpy as np
 from .filters import build_pair_data
 from .metrics import METRIC_LABELS, summarise, to_markdown
 from .population import generate_population
+from .predictor import LIKE_MODELS
 from .simulation import GroundTruth, SimConfig, run_simulation
 from .strategies import ALL_STRATEGIES
 
@@ -48,11 +49,13 @@ def mean_ci(values: list[float]) -> tuple[float, float]:
     return float(x.mean()), float(t95(x.size - 1) * x.std(ddof=1) / np.sqrt(x.size))
 
 
-def run_seed(users: int, days: int, seed: int, strategies: list[str]) -> dict[str, dict[str, float]]:
+def run_seed(
+    users: int, days: int, seed: int, strategies: list[str], like_model: str = "logistic"
+) -> dict[str, dict[str, float]]:
     t0 = time.time()
     pop = generate_population(users, seed=seed)
     pairs = build_pair_data(pop)
-    cfg = SimConfig(days=days, seed=seed)
+    cfg = SimConfig(days=days, seed=seed, like_model=like_model)
     truth = GroundTruth(pop, pairs, cfg)
     setup = time.time() - t0
     out = {}
@@ -66,7 +69,9 @@ def run_seed(users: int, days: int, seed: int, strategies: list[str]) -> dict[st
     return out
 
 
-def run(users: int, days: int, seeds: list[int], strategies: list[str], jobs: int = 1) -> dict[str, list[dict]]:
+def run(
+    users: int, days: int, seeds: list[int], strategies: list[str], jobs: int = 1, like_model: str = "logistic"
+) -> dict[str, list[dict]]:
     """Returns strategy -> list of per-seed summaries, in seed order.
 
     Each parallel job holds several N x N matrices: about 1 GB at 4,000 users,
@@ -77,10 +82,10 @@ def run(users: int, days: int, seeds: list[int], strategies: list[str], jobs: in
     workers = min(jobs, len(seeds))
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(run_seed, users, days, s, strategies) for s in seeds]
+            futures = [pool.submit(run_seed, users, days, s, strategies, like_model) for s in seeds]
             results = [f.result() for f in futures]  # in seed order
     else:
-        results = [run_seed(users, days, s, strategies) for s in seeds]
+        results = [run_seed(users, days, s, strategies, like_model) for s in seeds]
     return {name: [r[name] for r in results] for name in strategies}
 
 
@@ -159,6 +164,8 @@ def main() -> None:
     ap.add_argument("--strategies", nargs="+", default=list(ALL_STRATEGIES), choices=list(ALL_STRATEGIES))
     ap.add_argument("--baseline", default="random", choices=list(ALL_STRATEGIES),
                     help="strategy to compare the others against (added to the run if missing)")
+    ap.add_argument("--like-model", default="logistic", choices=sorted(LIKE_MODELS),
+                    help="logistic, or taste to add learned per-user taste factors")
     ap.add_argument("--jobs", type=int, default=1, help="seeds to run in parallel (about 1 GB each at 4,000 users)")
     ap.add_argument("--out", help="also write the report to this markdown file")
     ap.add_argument("--save-json", help="also save raw per-seed results to this JSON file")
@@ -170,7 +177,7 @@ def main() -> None:
     if args.baseline not in strategies:
         strategies.insert(0, args.baseline)
 
-    per_seed = run(args.users, args.days, args.seeds, strategies, jobs=args.jobs)
+    per_seed = run(args.users, args.days, args.seeds, strategies, jobs=args.jobs, like_model=args.like_model)
     text = report(per_seed, args.baseline)
     print()
     print(text)
