@@ -116,6 +116,12 @@ def run_simulation(
     match_days: list[list[int]] = [[] for _ in range(n)]
     last_match_day = np.zeros(n, dtype=np.int32)
     recent = np.zeros(n, dtype=np.int32)
+    # Days a user has been active on the app since their last match (or since
+    # joining). The simulator has no voluntary dormancy, so every active day
+    # counts, including days spent waiting on likes after running out of new
+    # profiles. A real app should only count days the user actually opened it.
+    active_days_unmatched = np.zeros(n, dtype=np.int32)
+    matched_today = np.zeros(n, dtype=bool)
 
     res = SimResult(strategy=strategy.name, config=cfg)
     res.left_reason = np.zeros(n, dtype=np.int8)
@@ -152,6 +158,8 @@ def run_simulation(
             match_days[u].append(day)
             last_match_day[u] = day
             recent[u] += 1
+            active_days_unmatched[u] = 0
+            matched_today[u] = True
         seen[a, b] = seen[b, a] = True
         p_ab = sigmoid(truth.logit[a, b])
         p_ba = sigmoid(truth.logit[b, a])
@@ -186,8 +194,16 @@ def run_simulation(
         if strategy.needs_truth:  # simulation-only upper bound, see OracleStrategy
             p_true = sigmoid(truth.logit - np.float32(cfg.fatigue_per_match) * recent[:, None].astype(np.float32))
         ctx = RankContext(
-            p_hat=p_hat, stats=stats, pending=pending, review_cap=cfg.inbound_review_cap, rng=rng, p_true=p_true
+            p_hat=p_hat,
+            stats=stats,
+            pending=pending,
+            review_cap=cfg.inbound_review_cap,
+            rng=rng,
+            p_true=p_true,
+            starvation=np.clip(active_days_unmatched / cfg.giveup_after_days, 0.0, 1.0).astype(np.float32),
         )
+
+        matched_today[:] = False
 
         # 1. Feed
         if strategy.needs_model and p_hat is None:
@@ -236,6 +252,8 @@ def run_simulation(
                 if decide(u, liker):
                     make_match(u, liker, day)
             inbound[u] = [(l, when[l]) for l, _ in queue if l not in reviewed]
+
+        active_days_unmatched[active & ~matched_today] += 1
 
         # 3. Bad churn: long stretches with no match
         quiet = active & (day - last_match_day >= cfg.giveup_after_days)

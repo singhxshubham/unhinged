@@ -13,6 +13,10 @@ so strategies only have to rank.
 - reciprocal_capacity
                reciprocal, discounted for candidates already buried in
                unreviewed likes, and inbound likes reviewed best-first
+- fair_exposure
+               reciprocal_capacity, plus a boost for users who have gone
+               active days without a match, only in feeds of people more
+               likely than usual to like them
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -23,7 +27,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .predictor import UserStats
+from .predictor import UserStats, sigmoid
 
 
 @dataclass
@@ -34,6 +38,8 @@ class RankContext:
     review_cap: int  # inbound likes a user can review per day
     rng: np.random.Generator
     p_true: np.ndarray | None = None  # true like odds, only filled for the oracle
+    # 0 = just joined or matched today, 1 = no match for giveup_after_days active days or more
+    starvation: np.ndarray | None = None
 
 
 def harmonic_mean(p_ab: np.ndarray, p_ba: np.ndarray) -> np.ndarray:
@@ -105,6 +111,34 @@ class ReciprocalCapacityStrategy(Strategy):
         return sorted(likers, key=lambda liker: -float(ctx.p_hat[user, liker]))
 
 
+class FairExposureStrategy(ReciprocalCapacityStrategy):
+    """Reciprocal plus capacity, with a boost for people who have gone a while without a match.
+
+    Starvation counts active days since the last match (0 to 1). The boost is
+    gated twice:
+    - on the viewer: only where the viewer is more likely than their own
+      usual like rate to like the starved person, because that is the like the
+      starved person needs;
+    - on the candidate: scaled down as their likes queue fills (full lift
+      with an empty queue, none with a full one), so a busy starved user is
+      never pushed above an equally good candidate with room.
+    """
+
+    name = "fair_exposure"
+    boost = 1.0  # a fully starved candidate's score is at most multiplied by (1 + boost)
+    gate_width = 0.05  # softness of the viewer-interest gate
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        base = super().scores(ctx)
+        if ctx.starvation is None:
+            return base
+        like_rate = ctx.stats.like_rate().astype(np.float32)
+        interest = sigmoid((ctx.p_hat - like_rate[:, None]) / self.gate_width).astype(np.float32)
+        has_room = np.clip(1.0 - ctx.pending / ctx.review_cap, 0.0, 1.0).astype(np.float32)
+        lift = 1.0 + self.boost * (ctx.starvation * has_room)[None, :] * interest
+        return base * lift
+
+
 class OracleStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, but with the true like odds instead of the model.
 
@@ -131,6 +165,7 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         OneSidedStrategy,
         ReciprocalStrategy,
         ReciprocalCapacityStrategy,
+        FairExposureStrategy,
         OracleStrategy,
     )
 }
