@@ -90,6 +90,6 @@ def to_markdown(rows: dict[str, dict[str, float]]) -> str:
             elif key.startswith(("gini", "model")):
                 cells.append(f"{v:.2f}")
             else:
-                cells.append(f"{int(v):,}")
+                cells.append(f"{v:,.0f}")
         lines.append(f"| {label} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
