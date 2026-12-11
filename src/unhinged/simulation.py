@@ -297,6 +297,9 @@ def run_simulation(
                         inbound[c].append((v, day))
 
         # 2. Review inbound likes
+        # Matches made in today's feed count from now on (strategies that
+        # pace the review side need the live value, not the start-of-day copy).
+        ctx.recent_matches = recent  # live: also reflects matches made during review
         for u in rng.permutation(np.flatnonzero(active)):
             if not active[u]:
                 continue

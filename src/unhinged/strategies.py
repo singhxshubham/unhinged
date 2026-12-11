@@ -24,6 +24,9 @@ so strategies only have to rank.
 - paced_busy   viewers with a match in the last 7 days get a random
                (capacity-discounted) feed; best picks go to people who
                are currently dry
+- paced_inbound
+               paced_busy, plus busy users review incoming likes in arrival
+               order instead of best first
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -224,9 +227,8 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
 
     In the simulator a "recent match" is a fatigue proxy, not "something
     going": matches don't stay open, so it also covers matches that led to a
-    bad date or no date. Inbound likes are not paced (busy users still review
-    their best likers first); that is a possible follow-up, but holding
-    likes back would need an exemption from like expiry.
+    bad date or no date. Inbound likes are not paced here (busy users still
+    review their best likers first); see PacedInboundStrategy.
     """
 
     name = "paced_busy"
@@ -241,6 +243,31 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
             noise = ctx.rng.random((int(busy.sum()), out.shape[1]), dtype=np.float32)
             out[busy] = noise * capacity[None, :]
         return out
+
+
+class PacedInboundStrategy(PacedBusyStrategy):
+    """paced_busy, plus pacing on the receiving side.
+
+    A user with a match in the last 7 days (including earlier today) reviews
+    incoming likes in arrival order, oldest first, instead of best first.
+    Users with no recent match still review best first.
+
+    What this actually does: busy users are mostly popular users with long
+    queues. Arrival order spreads their limited daily reviews across more
+    distinct likers and reviews likes before they expire, instead of always
+    answering the same top likers. It does NOT reliably hold the best likers
+    back for later: the busy window and like expiry are both 7 days, so a
+    like that arrives while someone is busy usually expires before they stop
+    being busy. A deadline-aware order (best first among likes about to
+    expire) is a possible refinement.
+    """
+
+    name = "paced_inbound"
+
+    def order_inbound(self, user: int, likers: list[int], ctx: RankContext) -> list[int]:
+        if ctx.recent_matches is not None and ctx.recent_matches[user] > 0:
+            return list(likers)  # the queue is kept oldest first
+        return super().order_inbound(user, likers, ctx)
 
 
 class OracleStrategy(ReciprocalCapacityStrategy):
@@ -273,6 +300,7 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         IntroFloorStrategy,
         PacedMixStrategy,
         PacedBusyStrategy,
+        PacedInboundStrategy,
         OracleStrategy,
     )
 }
