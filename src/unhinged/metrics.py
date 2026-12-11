@@ -33,6 +33,7 @@ def summarise(res: SimResult, pop: Population) -> dict[str, float]:
     for a, b, _, _ in res.dates:
         dated[a] = dated[b] = True
 
+    days_active = np.where(res.left_day >= 0, res.left_day + 1, res.config.days)
     found = res.left_reason == FOUND_SOMEONE
     gave_up = res.left_reason == GAVE_UP
     couples = sum(1 for d in res.dates if d[3])
@@ -52,6 +53,10 @@ def summarise(res: SimResult, pop: Population) -> dict[str, float]:
         "pct_men_with_date": 100 * _share(dated, men),
         "matches_per_100_likes": 100 * len(res.matches) / max(res.likes_sent, 1),
         "likes_expired_unseen": res.likes_expired,
+        "feed_views_per_day_men": float(res.feed_views[men].sum() / max(days_active[men].sum(), 1)),
+        "feed_views_per_day_women": float(res.feed_views[women].sum() / max(days_active[women].sum(), 1)),
+        "pct_days_empty_feed_men": 100 * float(res.empty_feed_days[men].sum() / max(days_active[men].sum(), 1)),
+        "pct_days_empty_feed_women": 100 * float(res.empty_feed_days[women].sum() / max(days_active[women].sum(), 1)),
         "intros_reserved": res.intros_reserved,
         "intros_liked": res.intros_liked,
         "gini_likes_received_men": gini(res.stats.recv_likes[men]),
@@ -75,6 +80,10 @@ METRIC_LABELS = {
     "pct_men_with_date": "% men with 1+ date",
     "matches_per_100_likes": "Matches per 100 likes",
     "likes_expired_unseen": "Likes expired unseen",
+    "feed_views_per_day_men": "Feed profiles seen per day, men",
+    "feed_views_per_day_women": "Feed profiles seen per day, women",
+    "pct_days_empty_feed_men": "% active days with an empty feed, men",
+    "pct_days_empty_feed_women": "% active days with an empty feed, women",
     "intros_reserved": "Guaranteed introductions",
     "intros_liked": "Introductions liked",
     "gini_likes_received_men": "Gini of likes to men",
@@ -93,7 +102,7 @@ def to_markdown(rows: dict[str, dict[str, float]]) -> str:
             v = rows[name][key]
             if isinstance(v, float) and np.isnan(v):
                 cells.append("n/a")
-            elif key.startswith(("pct_", "matches_per")):
+            elif key.startswith(("pct_", "matches_per", "feed_views")):
                 cells.append(f"{v:.1f}")
             elif key.startswith(("gini", "model")):
                 cells.append(f"{v:.2f}")

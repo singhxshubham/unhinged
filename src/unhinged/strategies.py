@@ -27,6 +27,8 @@ so strategies only have to rank.
 - paced_inbound
                paced_busy, plus busy users review incoming likes in arrival
                order instead of best first
+- paced_pool   paced_inbound, plus a daily exposure budget so people with
+               small eligible pools aren't shown to all of them at once
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -63,6 +65,7 @@ class Strategy:
     needs_model = False
     needs_truth = False
     explore = 0  # daily feed slots filled with random eligible profiles instead of top scores
+    exposure_horizon: int | None = None  # spread each candidate's remaining pool over this many days
 
     def scores(self, ctx: RankContext) -> np.ndarray:
         raise NotImplementedError
@@ -70,6 +73,10 @@ class Strategy:
     def order_inbound(self, user: int, likers: list[int], ctx: RankContext) -> list[int]:
         """Default: most recent likes first (the list is kept oldest first)."""
         return likers[::-1]
+
+    def exposure_priority(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+        """Who keeps a candidate when the exposure budget is tight. Default: the scores S."""
+        return None
 
     def reserve(self, ctx: RankContext, S: np.ndarray, top: np.ndarray) -> np.ndarray | None:
         """Optional guaranteed introductions: reserved[v] = candidate or -1.
@@ -244,6 +251,17 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
             out[busy] = noise * capacity[None, :]
         return out
 
+    def exposure_priority(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+        """Busy viewers' scores are random, so they rank below every real score."""
+        if ctx.recent_matches is None:
+            return None
+        busy = ctx.recent_matches > 0
+        finite = S[np.isfinite(S)]
+        if finite.size == 0:
+            return S
+        offset = float(finite.max() - finite.min()) + 1.0  # puts every busy score below every dry one
+        return np.where(busy[:, None], S - offset, S)
+
 
 class PacedInboundStrategy(PacedBusyStrategy):
     """paced_busy, plus pacing on the receiving side.
@@ -268,6 +286,21 @@ class PacedInboundStrategy(PacedBusyStrategy):
         if ctx.recent_matches is not None and ctx.recent_matches[user] > 0:
             return list(likers)  # the queue is kept oldest first
         return super().order_inbound(user, likers, ctx)
+
+
+class PacedPoolStrategy(PacedInboundStrategy):
+    """paced_inbound, plus a daily exposure budget per candidate.
+
+    Mutual ranking shows people with small eligible pools to most of their
+    best matches in the first few days; once they've all passed, nobody new
+    is left and the person gives up (mostly women with strict filters). The
+    budget lets each candidate be shown to about 1/`exposure_horizon` of
+    their remaining pool a day. When the budget is tight, dry viewers keep a
+    candidate ahead of busy ones (see PacedBusyStrategy.exposure_priority).
+    """
+
+    name = "paced_pool"
+    exposure_horizon = 25
 
 
 class OracleStrategy(ReciprocalCapacityStrategy):
@@ -301,6 +334,7 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         PacedMixStrategy,
         PacedBusyStrategy,
         PacedInboundStrategy,
+        PacedPoolStrategy,
         OracleStrategy,
     )
 }

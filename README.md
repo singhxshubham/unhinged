@@ -24,6 +24,10 @@ Incumbent apps earn more the longer people keep searching and paying for visibil
 | `reciprocal` | Show who you'll like AND who'll like you back |
 | `reciprocal_capacity` | Reciprocal, plus don't pile more likes on people who can't review them |
 | `fair_exposure` | reciprocal_capacity, plus a lift for users going days without a match, where the viewer is likely to be into them |
+| `intro_floor` | One guaranteed introduction a day for starved users (no effect; kept for the record) |
+| `paced_mix` / `paced_busy` | Pacing: random slots / a looser feed for people with a recent match |
+| `paced_inbound` | paced_busy, plus busy users answer likes in arrival order |
+| `paced_pool` | **Current best.** paced_inbound plus a daily exposure budget so small pools last |
 | `oracle` | Simulation-only ceiling: reciprocal_capacity with the true odds |
 
 ## The simulator
