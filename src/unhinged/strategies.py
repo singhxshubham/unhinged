@@ -74,6 +74,10 @@ class Strategy:
         """Default: most recent likes first (the list is kept oldest first)."""
         return likers[::-1]
 
+    def exposure_priority(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+        """Who keeps a candidate when the exposure budget is tight. Default: the scores S."""
+        return None
+
     def reserve(self, ctx: RankContext, S: np.ndarray, top: np.ndarray) -> np.ndarray | None:
         """Optional guaranteed introductions: reserved[v] = candidate or -1.
 
@@ -247,6 +251,13 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
             out[busy] = noise * capacity[None, :]
         return out
 
+    def exposure_priority(self, ctx: RankContext, S: np.ndarray) -> np.ndarray | None:
+        """Busy viewers' scores are random, so they rank below every real score."""
+        if ctx.recent_matches is None:
+            return None
+        busy = ctx.recent_matches > 0
+        return np.where(busy[:, None], S - 2.0, S)
+
 
 class PacedInboundStrategy(PacedBusyStrategy):
     """paced_busy, plus pacing on the receiving side.
@@ -279,12 +290,13 @@ class PacedPoolStrategy(PacedInboundStrategy):
     Mutual ranking shows people with small eligible pools to most of their
     best matches in the first few days; once they've all passed, nobody new
     is left and the person gives up (mostly women with strict filters). The
-    budget spreads each candidate's remaining pool over `exposure_horizon`
-    days.
+    budget lets each candidate be shown to about 1/`exposure_horizon` of
+    their remaining pool a day. When the budget is tight, dry viewers keep a
+    candidate ahead of busy ones (see PacedBusyStrategy.exposure_priority).
     """
 
     name = "paced_pool"
-    exposure_horizon = 15
+    exposure_horizon = 25
 
 
 class OracleStrategy(ReciprocalCapacityStrategy):

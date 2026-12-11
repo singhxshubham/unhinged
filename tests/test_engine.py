@@ -537,32 +537,87 @@ def test_inbound_queue_reaches_strategies_oldest_first_and_busy_is_live(city):
     assert checked and all(b >= 1 for b in checked)
 
 
-def test_exposure_budget_caps_views_keeps_best_viewers_and_refills():
+def _crowded(n=60, k=3, hot=4, seed=0):
+    """Everyone's top picks are the same few 'hot' candidates."""
+    rng = np.random.default_rng(seed)
+    S = rng.random((n, n)).astype(np.float32)
+    S[:, :hot] += 2.0
+    np.fill_diagonal(S, -np.inf)
+    top = np.argpartition(-S, kth=k - 1, axis=1)[:, :k]
+    return S, top
+
+
+def test_exposure_budget_always_holds_and_keeps_highest_priority_viewers():
     from unhinged.simulation import apply_exposure_budget
 
-    rng = np.random.default_rng(0)
-    S = rng.random((40, 40)).astype(np.float32)
-    S[:, 0] += 2.0  # everyone's top pick is candidate 0
-    np.fill_diagonal(S, -np.inf)
-    top = np.argpartition(-S, kth=2, axis=1)[:, :3]
+    S, top = _crowded()
     out = apply_exposure_budget(S, top, horizon_days=10)
-    budget = int(np.ceil(39 / 10))
+    budget = np.ceil(np.isfinite(S).sum(axis=0) / 10)
+    shown = np.take_along_axis(S, out, axis=1)
+    cols = out[np.isfinite(shown)]
+    assert (np.bincount(cols, minlength=S.shape[0]) <= budget).all()
     holders = np.flatnonzero((out == 0).any(axis=1))
-    assert len(holders) == budget
-    # The viewers who keep candidate 0 are the ones who scored them highest.
-    best = np.argsort(-S[:, 0])[:budget]
-    assert set(holders) == set(best)
-    # Everyone still has 3 distinct allowed profiles, and no candidate is over budget.
-    assert all(len(set(r)) == 3 and np.isfinite(S[v, r]).all() for v, r in enumerate(out))
-    counts = np.bincount(out.ravel(), minlength=40)
-    allowed = np.isfinite(S).sum(axis=0)
-    assert (counts <= np.maximum(1, np.ceil(allowed / 10))).all()
-    S2 = S.copy()
-    apply_exposure_budget(S2, top, horizon_days=10)
-    assert np.array_equal(S2, S)
+    assert set(holders) == set(np.argsort(-S[:, 0])[: int(budget[0])])
+    # A custom priority decides who keeps a candidate instead of the score.
+    prio = S.copy()
+    prio[:10] += 10.0
+    out2 = apply_exposure_budget(S, top, horizon_days=10, priority=prio)
+    holders2 = np.flatnonzero((out2 == 0).any(axis=1))
+    assert set(holders2) <= set(range(10))
 
 
-def test_strategies_without_budget_are_unchanged_and_budget_runs_in_simulation(city):
+def test_exposure_budget_only_touches_dropped_slots_and_leaves_s_alone():
+    from unhinged.simulation import apply_exposure_budget
+
+    S, top = _crowded()
+    S_before = S.copy()
+    out = apply_exposure_budget(S, top, horizon_days=10)
+    assert np.array_equal(S, S_before)
+    kept = out == top
+    # Every changed slot replaced a hot candidate that was over budget.
+    assert (top[~kept] < 4).all()
+    # No duplicates, and every filled slot is an allowed profile.
+    for v, row in enumerate(out):
+        real = [c for c in row if c != v]
+        assert len(set(real)) == len(real)
+        assert np.isfinite(S[v, real]).all()
+
+
+def test_exposure_budget_leaves_slot_empty_when_nothing_else_is_allowed():
+    from unhinged.simulation import apply_exposure_budget
+
+    n = 6
+    S = np.full((n, n), -np.inf, dtype=np.float32)
+    S[1:, 0] = 1.0  # everyone can only see candidate 0
+    top = np.zeros((n, 1), dtype=np.int64)
+    top[0, 0] = 1  # row 0 has nothing allowed; points at a -inf index
+    out = apply_exposure_budget(S, top, horizon_days=5)  # budget ceil(5/5) = 1
+    holders = [v for v in range(n) if out[v, 0] == 0]
+    assert len(holders) == 1
+    for v in range(1, n):
+        if v not in holders:
+            assert out[v, 0] == v and not np.isfinite(S[v, out[v, 0]])
+
+
+def test_exposure_budget_rejects_unsafe_matrices():
+    from unhinged.simulation import apply_exposure_budget
+
+    with pytest.raises(ValueError):
+        apply_exposure_budget(np.ones((3, 3), dtype=np.float32), np.zeros((3, 1), dtype=np.int64), 5)
+
+
+def test_paced_busy_priority_puts_busy_viewers_last():
+    from unhinged.strategies import PacedBusyStrategy
+
+    p_hat = np.full((3, 3), 0.5, dtype=np.float32)
+    ctx = _fair_ctx(p_hat, [0.0] * 3)
+    ctx.recent_matches = np.array([1, 0, 0])
+    S = np.array([[-np.inf, 0.9, 0.9], [0.05, -np.inf, 0.05], [0.05, 0.05, -np.inf]], dtype=np.float32)
+    prio = PacedBusyStrategy().exposure_priority(ctx, S)
+    assert prio[0, 1] < prio[2, 1]  # busy viewer 0's high random score ranks below dry viewer 2
+
+
+def test_budget_changes_simulation_and_reports_feed_sizes(city):
     pop, pairs = city
     cfg = SimConfig(days=8, seed=5)
     truth = GroundTruth(pop, pairs, cfg)
@@ -574,4 +629,16 @@ def test_strategies_without_budget_are_unchanged_and_budget_runs_in_simulation(c
     b = run_simulation(pop, pairs, truth, ALL_STRATEGIES["paced_inbound"](), cfg)
     assert a.matches == b.matches and a.dates == b.dates
     c = run_simulation(pop, pairs, truth, ALL_STRATEGIES["paced_pool"](), cfg)
-    assert len(c.matches) > 0
+    assert c.matches != b.matches
+    sb, sc = summarise(b, pop), summarise(c, pop)
+    assert 0 < sc["feed_views_per_day_men"] <= sb["feed_views_per_day_men"] + 1e-9
+
+
+def test_budget_with_explore_is_rejected(city):
+    class Both(ALL_STRATEGIES["paced_pool"]):
+        explore = 1
+
+    pop, pairs = city
+    cfg = SimConfig(days=2, seed=0)
+    with pytest.raises(ValueError):
+        run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), Both(), cfg)
