@@ -96,7 +96,29 @@ class SimResult:
     stats: UserStats | None = None
     likes_sent: int = 0
     likes_expired: int = 0
+    intros_reserved: int = 0  # feed slots actually given to a guaranteed introduction
+    intros_shown: int = 0  # of those, how many the viewer saw (both still active)
+    intros_liked: int = 0  # of those, how many the viewer liked
     model_auc: float = float("nan")
+
+
+def apply_reservations(top: np.ndarray, S: np.ndarray, reserved: np.ndarray) -> set[tuple[int, int]]:
+    """Put each viewer's reserved candidate into their feed, in place.
+
+    reserved[v] is a candidate index or -1. The candidate replaces the
+    viewer's lowest-scored slot (an empty, -inf slot if there is one).
+    Reservations the viewer may not see (score -inf) or that are already in
+    the feed change nothing. Returns the (viewer, candidate) pairs actually
+    inserted.
+    """
+    inserted: set[tuple[int, int]] = set()
+    for v in np.flatnonzero(reserved >= 0):
+        c = int(reserved[v])
+        if not np.isfinite(S[v, c]) or c in top[v]:
+            continue
+        top[v, int(np.argmin(S[v, top[v]]))] = c
+        inserted.add((int(v), c))
+    return inserted
 
 
 def run_simulation(
@@ -214,21 +236,31 @@ def run_simulation(
         matched_today[:] = False
 
         # 1. Feed
-        if strategy.needs_model and p_hat is None:
+        warming_up = strategy.needs_model and p_hat is None
+        if warming_up:
             scores = rng.random((n, n), dtype=np.float32)
         else:
             scores = strategy.scores(ctx)
         candidate = pairs.eligible & ~seen & ~liked.T & active[None, :] & active[:, None]
         S = np.where(candidate, scores, -np.inf).astype(np.float32)
         top = np.argpartition(-S, kth=min(k, n - 1) - 1, axis=1)[:, :k]
+        intro_pairs: set[tuple[int, int]] = set()
+        if not warming_up:
+            reserved = strategy.reserve(ctx, S, top)
+            if reserved is not None:
+                intro_pairs = apply_reservations(top, S, reserved)
+                res.intros_reserved += len(intro_pairs)
 
         viewers = rng.permutation(np.flatnonzero(active))
         for v in viewers:
             for c in top[v][np.argsort(-S[v, top[v]])]:
                 if not np.isfinite(S[v, c]) or not (active[v] and active[c]) or seen[v, c]:
                     continue
+                is_intro = (int(v), int(c)) in intro_pairs
+                res.intros_shown += is_intro
                 if decide(v, c):
                     res.likes_sent += 1
+                    res.intros_liked += is_intro
                     if liked[c, v]:
                         inbound[v] = [(l, d) for l, d in inbound[v] if l != c]
                         make_match(v, c, day)

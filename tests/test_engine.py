@@ -314,3 +314,94 @@ def test_taste_model_handles_tiny_event_logs(city):
     tm = TasteModel(n_users=pop.size, seed=0).fit_events(v, t, y, stats, pairs)
     assert np.isfinite(tm.w).all() and np.isfinite(tm.b)
     assert np.isfinite(tm.score_new_events(v, t, pairs)).all()
+
+
+def test_apply_reservations_inserts_reserved_candidate():
+    from unhinged.simulation import apply_reservations
+
+    S = np.array([[-np.inf, 0.9, 0.8, 0.1, -np.inf], [0.5, -np.inf, 0.4, 0.3, 0.2]], dtype=np.float32)
+    top = np.array([[1, 2], [0, 2]])
+    inserted = apply_reservations(top, S, np.array([3, 4]))
+    assert inserted == {(0, 3), (1, 4)}
+    assert set(top[0]) == {1, 3}  # 3 replaced the lowest slot (2)
+    assert set(top[1]) == {0, 4}
+    # Already in the feed, or not allowed (-inf): nothing changes, nothing counted.
+    top2 = np.array([[1, 2], [0, 2]])
+    assert apply_reservations(top2, S, np.array([2, -1])) == set()
+    assert apply_reservations(top2, S, np.array([0, -1])) == set()
+    assert set(top2[0]) == {1, 2}
+
+
+def test_apply_reservations_fills_an_empty_slot_first():
+    from unhinged.simulation import apply_reservations
+
+    S = np.array([[-np.inf, 0.9, -np.inf, 0.1]], dtype=np.float32)
+    top = np.array([[1, 2]])  # slot 2 is -inf: fewer candidates than feed slots
+    assert apply_reservations(top, S, np.array([3])) == {(0, 3)}
+    assert set(top[0]) == {1, 3}
+
+
+def _floor_case(pending=None, p_hat=None):
+    p_hat = np.full((5, 5), 0.5, dtype=np.float32) if p_hat is None else p_hat
+    ctx = _fair_ctx(p_hat, [0.0, 0.0, 0.0, 1.0, 0.5], pending=pending or [0] * 5)
+    S = np.array(
+        [
+            [-np.inf, 0.1, 0.1, 0.9, 0.8],  # viewer 0 is the best match for both 3 and 4
+            [0.1, -np.inf, 0.1, 0.2, 0.7],
+            [0.1, 0.1, -np.inf, 0.3, 0.1],
+            [-np.inf] * 5,
+            [-np.inf] * 5,
+        ],
+        dtype=np.float32,
+    )
+    top = np.array([[1, 2], [0, 2], [0, 1], [0, 1], [0, 1]])
+    return ctx, S, top
+
+
+def test_intro_floor_gives_each_starved_user_one_distinct_best_viewer():
+    from unhinged.strategies import IntroFloorStrategy
+
+    ctx, S, top = _floor_case()
+    out = IntroFloorStrategy().reserve(ctx, S, top)
+    assert out[0] == 3  # most starved goes first and takes the best viewer
+    assert out[1] == 4  # next best free viewer for user 4
+    assert (out[2:] == -1).all()
+    ctx_full, S, top = _floor_case(pending=[0, 0, 0, 5, 5])  # full queues get nothing
+    assert (IntroFloorStrategy().reserve(ctx_full, S, top) == -1).all()
+
+
+def test_intro_floor_skips_viewers_who_already_see_them_or_are_not_interested():
+    from unhinged.strategies import IntroFloorStrategy
+
+    ctx, S, top = _floor_case()
+    top[0] = [3, 1]  # viewer 0 already has user 3 in the feed
+    out = IntroFloorStrategy().reserve(ctx, S, top)
+    assert out[0] == 4 and out[2] == 3 and out[1] == -1
+    # Viewer 0 is less likely than usual (1/3) to like user 3: not picked for them.
+    p_hat = np.full((5, 5), 0.5, dtype=np.float32)
+    p_hat[0, 3] = 0.2
+    ctx, S, top = _floor_case(p_hat=p_hat)
+    out = IntroFloorStrategy().reserve(ctx, S, top)
+    assert out[0] == 4 and out[2] == 3
+
+
+def test_intro_floor_without_starved_users_equals_reciprocal_capacity(city):
+    from unhinged.strategies import IntroFloorStrategy
+
+    class NoFloor(IntroFloorStrategy):
+        threshold = float("inf")
+
+    pop, pairs = city
+    cfg = SimConfig(days=10, seed=3)
+    truth = GroundTruth(pop, pairs, cfg)
+    a = run_simulation(pop, pairs, truth, NoFloor(), cfg)
+    b = run_simulation(pop, pairs, truth, ALL_STRATEGIES["reciprocal_capacity"](), cfg)
+    assert a.matches == b.matches and a.dates == b.dates
+
+
+def test_intro_floor_reserves_intros_in_simulation(city):
+    pop, pairs = city
+    cfg = SimConfig(days=10, seed=3)
+    res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["intro_floor"](), cfg)
+    assert res.intros_reserved > 0
+    assert res.intros_liked <= res.intros_shown <= res.intros_reserved
