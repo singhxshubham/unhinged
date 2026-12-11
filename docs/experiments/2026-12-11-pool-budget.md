@@ -14,40 +14,47 @@ Even under `paced_inbound`, women gave up about 4 points more than under random.
 
 ## Result
 
-10 seeds, 4,000 users, 30 days, paired by seed. Raw numbers in `data/2026-12-11-pool-budget-10seeds.json`.
+10 seeds, 4,000 users, 30 days, paired by seed. Raw numbers in `data/2026-12-11-pool-budget-10seeds.json` (final code, after both review rounds).
 
-| Metric | random | paced_inbound | paced_pool (25 days) | horizon 40 |
-|---|---|---|---|---|
-| Couples who left together | 524 | 539 | 538 | 527 |
-| % users who gave up | 41.4 | 40.5 | **36.4** | 35.7 |
-| % men who gave up | 50.5 | 48.1 | **44.8** | 44.2 |
-| % women who gave up | 13.9 | 17.7 | **11.3** | 10.2 |
-| Matches per 100 likes | 7.3 | 8.1 | 9.2 | 10.7 |
-| Feed profiles seen per day, men | 3.3 | 3.2 | **2.5** | 2.0 |
-| Feed profiles seen per day, women | 4.5 | 4.4 | 4.5 | 4.3 |
+| Metric | random | paced_inbound | paced_pool |
+|---|---|---|---|
+| Couples who left together | 524 | 539 | **540** |
+| % users who gave up | 41.4 | 40.5 | **38.1** |
+| % men who gave up | 50.5 | 48.1 | **46.7** |
+| % women who gave up | 13.9 | 17.7 | **12.0** |
+| Matches per 100 likes | 7.3 | 8.1 | **9.4** |
+| Feed profiles seen per day, men | 3.3 | 3.2 | 2.5 |
+| Feed profiles seen per day, women | 4.5 | 4.4 | 4.4 |
+| % active days with an empty feed, men | 33.4 | 35.3 | 34.2 |
+| % active days with an empty feed, women | 10.3 | 11.3 | 8.2 |
 
-`paced_pool` vs random: give-ups -5.0 ± 0.7 points (women -2.6 ± 0.7, men -5.7 ± 0.8), couples +13.6 ± 14.7.
-Horizon 40 cuts give-ups slightly more but costs couples (-11 ± 14 vs paced_inbound) and shrinks men's feeds to 2 a day, so 25 is the default.
+`paced_pool` vs random, paired: couples **+16.1 ± 12.6**, give-ups **-3.3 ± 0.2** (women -1.8 ± 0.4, men -3.8 ± 0.3). It is the first strategy that beats random on couples and on give-ups for both genders.
+
+An earlier, unfixed version of the budget looked better on paper (women 11.3%, overall 36.4%) but the review showed it wasn't enforcing the budget and handed scarce slots to busy viewers' random picks; those numbers are not used.
+
+Horizon: 25 days. A 40-day horizon (tested on the unfixed version) shrank men's feeds to 2 a day and cost couples, so it wasn't pursued.
 
 ## The catch, and a control
 
-The budget shrinks men's feeds by about 0.7 profiles a day. Does the gain come just from men seeing fewer women? Control: `paced_inbound` with men's feeds thinned at random by the same amount, no budget (`scripts/thin_men_control.py`, data in `data/2026-12-11-thin-men-control-10seeds.json`).
+The budget shrinks men's feeds by about 0.7 profiles a day. Does the gain come just from men seeing fewer women? Control: `paced_inbound` with men's feeds thinned at random by a matched amount, no budget (`scripts/thin_men_control.py`, data in `data/2026-12-11-thin-men-control-10seeds.json`).
 
 | vs paced_inbound | thin-men control | paced_pool |
 |---|---|---|
-| Men's feed views per day | -0.75 | -0.68 |
-| % women who gave up | -4.2 ± 0.8 | **-6.5 ± 0.8** |
-| % men who gave up | -0.9 ± 0.7 | **-3.3 ± 1.1** |
-| Couples | -1.8 ± 13.4 | -1.0 ± 8.4 |
+| Men's feed views per day | -0.75 | -0.70 |
+| % users who gave up | -1.7 ± 0.6 | **-2.4 ± 0.6** |
+| % women who gave up | -4.2 ± 0.8 | **-5.7 ± 0.3** |
+| % men who gave up | -0.9 ± 0.7 | -1.4 ± 0.7 |
+| Couples | -1.8 ± 13.4 | +1.5 ± 8.5 |
 
-paced_pool minus the control: give-ups -2.4 ± 0.8 (women -2.3 ± 0.9, men -2.4 ± 0.9), couples +0.8 ± 13.8.
+paced_pool minus the control: women's give-ups -1.5 ± 0.7, overall -0.7 ± 0.5, men -0.5 ± 0.5 (not significant), couples +3.3 ± 10.9.
 
-- About two-thirds of women's improvement comes from men seeing fewer profiles: fewer likes flooding women.
-- The targeted budget adds a real further cut for **both** men and women on top of that.
-- Couples don't change; this is about keeping people on the app, which keeps the market alive.
+- Most of the improvement over paced_inbound comes from men seeing fewer profiles, so women are flooded with fewer likes.
+- Targeting the budget at small pools adds a smaller but real cut for women on top.
+- Practical reading: cap how many people can reach someone each day, and spend that cap on the people with the fewest options first.
 
 ## Caveats for the real product
 
 - The simulator has no "boredom" churn. Men seeing 2.5 profiles a day instead of 3.2 might feel the app is empty and leave; the simulator can't show that. A real launch should test it.
-- This is consistent with the research brief: limiting how many people can reach women raises match rates in field studies.
+- The simulated city is small: about a third of men's active days end with an empty feed under every strategy, random included, because each man has only about 130 eligible women and sees 5 a day. In a real city pools are bigger, so exposure caps would bind differently. Re-run at larger scale before trusting absolute numbers.
+- Consistent with the research brief: limiting how many people can reach women raises match rates in field studies.
 - Known gap (separate fix): a person can still be shown to someone she already passed on; their like is then wasted.

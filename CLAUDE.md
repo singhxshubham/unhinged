@@ -14,7 +14,7 @@ A dating app for India that aims to beat Hinge by getting people to real dates, 
 - Research phase done. Full report: `docs/research/dating-app-algorithms-report.md`. Source notes: `docs/research/notes/`.
 - Building v0.1: matching engine plus a simulated Bangalore market in Python (`src/unhinged/`), to compare ranking strategies before building app screens.
 - Key findings (`docs/experiments/`): engagement-style ranking costs about 13% of couples; better prediction isn't the bottleneck, attention allocation is.
-- Current best strategy: `paced_pool` (mutual ranking + pacing busy users + daily exposure budget). Vs random: about +14 couples (within noise), 5 points fewer people giving up. Caveat: men see about 2.5 profiles a day instead of 3.2; boredom churn isn't simulated.
+- Current best strategy: `paced_pool` (mutual ranking + pacing busy users + daily exposure budget). Vs random: +16 ± 13 couples, 3.3 points fewer people giving up, better for both men and women. Caveats: men see about 2.5 profiles a day instead of 3.2 and boredom churn isn't simulated; the simulated city is small (pools run out within a month).
 - Workflow: feature branches, independent review before each PR, Shubham reviews and merges.
 
 ## What the research says (read the report for sources)
