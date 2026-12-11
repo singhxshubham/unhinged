@@ -405,3 +405,85 @@ def test_intro_floor_reserves_intros_in_simulation(city):
     res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["intro_floor"](), cfg)
     assert res.intros_reserved > 0
     assert res.intros_liked <= res.intros_shown <= res.intros_reserved
+
+
+def test_select_feed_top_and_random_slots():
+    from unhinged.simulation import select_feed
+
+    rng = np.random.default_rng(0)
+    S = rng.random((50, 50)).astype(np.float32)
+    S[:, 40:] = -np.inf  # not allowed
+    plain = select_feed(S, 5, 0, rng)
+    assert all(set(plain[v]) == set(np.argsort(-S[v])[:5]) for v in range(50))
+    mixed = select_feed(S, 5, 2, rng)
+    for v in range(50):
+        assert len(set(mixed[v])) == 5  # no duplicates
+        assert set(np.argsort(-S[v])[:3]) <= set(mixed[v])  # the 3 best are kept
+        assert np.isfinite(S[v, mixed[v]]).all()  # random picks are allowed candidates
+    # Fewer allowed candidates than slots: the extra slots point at -inf and get skipped.
+    tiny = np.full((2, 6), -np.inf, dtype=np.float32)
+    tiny[0, 1] = 0.5
+    feed = select_feed(tiny, 3, 2, rng)
+    assert 1 in feed[0] and np.isfinite(tiny[0, feed[0]]).sum() == 1
+
+
+def test_select_feed_without_explore_matches_plain_top_k_and_draws_nothing():
+    from unhinged.simulation import select_feed
+
+    S = np.random.default_rng(1).random((30, 30)).astype(np.float32)
+    rng = np.random.default_rng(7)
+    state = rng.bit_generator.state
+    feed = select_feed(S, 5, 0, rng)
+    assert np.array_equal(feed, np.argpartition(-S, kth=4, axis=1)[:, :5])
+    assert rng.bit_generator.state == state
+
+
+def test_select_feed_all_random_and_square_tiny_case():
+    from unhinged.simulation import select_feed
+
+    rng = np.random.default_rng(0)
+    S = rng.random((10, 10)).astype(np.float32)
+    feed = select_feed(S, 4, 4, rng)  # explore == k: every slot random
+    assert feed.shape == (10, 4) and all(len(set(r)) == 4 for r in feed)
+    tiny = np.full((4, 4), -np.inf, dtype=np.float32)
+    tiny[0, 1] = 0.5
+    feed = select_feed(tiny, 3, 2, rng)
+    assert np.isfinite(tiny[0, feed[0]]).sum() == 1
+
+
+def test_paced_busy_gives_recently_matched_viewers_a_random_capacity_aware_feed():
+    from unhinged.strategies import PacedBusyStrategy, ReciprocalCapacityStrategy
+
+    p_hat = np.full((3, 3), 0.5, dtype=np.float32)
+    ctx = _fair_ctx(p_hat, [0.0, 0.0, 0.0], pending=[0, 0, 5])
+    ctx.recent_matches = np.array([1, 0, 0])
+    paced = PacedBusyStrategy().scores(ctx)
+    plain = ReciprocalCapacityStrategy().scores(ctx)
+    assert np.array_equal(paced[1:], plain[1:])
+    assert not np.allclose(paced[0], plain[0])
+    # Candidate 2's queue is full (capacity 0.5): a busy viewer's random score is discounted too.
+    many = _fair_ctx(p_hat, [0.0] * 3, pending=[0, 0, 5])
+    many.recent_matches = np.array([1, 1, 1])
+    draws = np.stack([PacedBusyStrategy().scores(many) for _ in range(300)])
+    assert draws[:, :, 2].max() <= 0.5 + 1e-6
+
+
+def test_simulation_passes_recent_matches_to_strategies(city):
+    from unhinged.strategies import RandomStrategy
+
+    class Recorder(RandomStrategy):
+        def __init__(self):
+            self.recent = []
+
+        def scores(self, ctx):
+            self.recent.append(None if ctx.recent_matches is None else ctx.recent_matches.copy())
+            return super().scores(ctx)
+
+    pop, pairs = city
+    cfg = SimConfig(days=6, seed=4)
+    rec = Recorder()
+    res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), rec, cfg)
+    assert all(r is not None for r in rec.recent)
+    a, b, d = res.matches[0]
+    if d + 1 < cfg.days:
+        assert rec.recent[d + 1][a] >= 1 and rec.recent[d + 1][b] >= 1

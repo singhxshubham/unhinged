@@ -102,6 +102,34 @@ class SimResult:
     model_auc: float = float("nan")
 
 
+def select_feed(S: np.ndarray, k: int, explore: int, rng: np.random.Generator) -> np.ndarray:
+    """Each viewer's feed: the top (k - explore) by score, plus `explore` random picks.
+
+    Random picks come from the viewer's remaining allowed candidates (finite
+    score). Slots that can't be filled hold an index with score -inf, which
+    the feed loop skips.
+    """
+    n_rows, n_cols = S.shape
+    explore = max(0, min(explore, k))
+    n_top = k - explore
+    if n_top > 0:
+        best = np.argpartition(-S, kth=min(n_top, n_cols) - 1, axis=1)[:, :n_top]
+    else:
+        best = np.zeros((n_rows, 0), dtype=np.int64)
+    if explore == 0:
+        return best
+    R = np.where(np.isfinite(S), rng.random(S.shape, dtype=np.float32), -np.inf)
+    R[np.arange(n_rows)[:, None], best] = -np.inf  # don't pick the same profile twice
+    np.negative(R, out=R)
+    rand = np.argpartition(R, kth=min(explore, n_cols) - 1, axis=1)[:, :explore]
+    # A random slot with no allowed candidate left could repeat a best pick;
+    # point it at a not-allowed (-inf) index instead, which the feed loop skips.
+    empty = ~np.isfinite(np.take_along_axis(R, rand, axis=1))  # R is negated; inf stays inf
+    if empty.any():
+        rand[empty] = np.broadcast_to(np.argmin(S, axis=1)[:, None], rand.shape)[empty]
+    return np.concatenate([best, rand], axis=1)
+
+
 def apply_reservations(top: np.ndarray, S: np.ndarray, reserved: np.ndarray) -> set[tuple[int, int]]:
     """Put each viewer's reserved candidate into their feed, in place.
 
@@ -231,6 +259,7 @@ def run_simulation(
             rng=rng,
             p_true=p_true,
             starvation=np.clip(active_days_unmatched / cfg.giveup_after_days, 0.0, 1.0).astype(np.float32),
+            recent_matches=recent.copy(),
         )
 
         matched_today[:] = False
@@ -243,7 +272,7 @@ def run_simulation(
             scores = strategy.scores(ctx)
         candidate = pairs.eligible & ~seen & ~liked.T & active[None, :] & active[:, None]
         S = np.where(candidate, scores, -np.inf).astype(np.float32)
-        top = np.argpartition(-S, kth=min(k, n - 1) - 1, axis=1)[:, :k]
+        top = select_feed(S, k, strategy.explore, rng)
         intro_pairs: set[tuple[int, int]] = set()
         if not warming_up:
             reserved = strategy.reserve(ctx, S, top)

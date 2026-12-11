@@ -20,6 +20,10 @@ so strategies only have to rank.
 - intro_floor  reciprocal_capacity, plus one guaranteed introduction a day
                for each starved user, to the viewer with the best mutual
                score for them
+- paced_mix    reciprocal_capacity for 3 of 5 daily slots, random for 2
+- paced_busy   viewers with a match in the last 7 days get a random
+               (capacity-discounted) feed; best picks go to people who
+               are currently dry
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -43,6 +47,7 @@ class RankContext:
     p_true: np.ndarray | None = None  # true like odds, only filled for the oracle
     # 0 = just joined or matched today, 1 = no match for giveup_after_days active days or more
     starvation: np.ndarray | None = None
+    recent_matches: np.ndarray | None = None  # matches in the last 7 days, per user
 
 
 def harmonic_mean(p_ab: np.ndarray, p_ba: np.ndarray) -> np.ndarray:
@@ -54,6 +59,7 @@ class Strategy:
     name = "base"
     needs_model = False
     needs_truth = False
+    explore = 0  # daily feed slots filled with random eligible profiles instead of top scores
 
     def scores(self, ctx: RankContext) -> np.ndarray:
         raise NotImplementedError
@@ -194,6 +200,49 @@ class IntroFloorStrategy(ReciprocalCapacityStrategy):
         return out
 
 
+class PacedMixStrategy(ReciprocalCapacityStrategy):
+    """Reciprocal plus capacity for most of the feed, random picks for the rest.
+
+    Mutual ranking front-loads everyone's best options into the first days,
+    after which matches dry up. Mixing `explore` random slots into each
+    day's feed spreads good options over time.
+    """
+
+    name = "paced_mix"
+    explore = 2  # of the daily feed slots
+    # Known confound: this changes two things at once (only 3 top picks a
+    # day, and 2 random ones). A 3-slot control would separate them.
+
+
+class PacedBusyStrategy(ReciprocalCapacityStrategy):
+    """Save the best introductions for people who are currently dry.
+
+    A viewer with a match in the last 7 days gets an exploratory feed today:
+    random order, still discounted for candidates with full likes queues.
+    Viewers with no recent match get the best mutual picks. This stops
+    mutual ranking from using up everyone's best options in the first days.
+
+    In the simulator a "recent match" is a fatigue proxy, not "something
+    going": matches don't stay open, so it also covers matches that led to a
+    bad date or no date. Inbound likes are not paced (busy users still review
+    their best likers first); that is a possible follow-up, but holding
+    likes back would need an exemption from like expiry.
+    """
+
+    name = "paced_busy"
+
+    def scores(self, ctx: RankContext) -> np.ndarray:
+        out = super().scores(ctx)  # a new array, safe to edit
+        if ctx.recent_matches is None:
+            return out
+        busy = ctx.recent_matches > 0
+        if busy.any():
+            capacity = 1.0 / (1.0 + ctx.pending.astype(np.float32) / ctx.review_cap)
+            noise = ctx.rng.random((int(busy.sum()), out.shape[1]), dtype=np.float32)
+            out[busy] = noise * capacity[None, :]
+        return out
+
+
 class OracleStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, but with the true like odds instead of the model.
 
@@ -222,6 +271,8 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         ReciprocalCapacityStrategy,
         FairExposureStrategy,
         IntroFloorStrategy,
+        PacedMixStrategy,
+        PacedBusyStrategy,
         OracleStrategy,
     )
 }
