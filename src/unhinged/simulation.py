@@ -130,6 +130,45 @@ def select_feed(S: np.ndarray, k: int, explore: int, rng: np.random.Generator) -
     return np.concatenate([best, rand], axis=1)
 
 
+def apply_exposure_budget(S: np.ndarray, top: np.ndarray, horizon_days: int, max_rounds: int = 3) -> np.ndarray:
+    """Limit how many viewers see each candidate today, so small pools last.
+
+    A candidate's daily budget is ceil(viewers who could still see them /
+    horizon_days), at least 1. Where more feeds than that hold a candidate,
+    the viewers with the highest scores keep them; the others get their next
+    best allowed profile. Repeats a few rounds because refills can push
+    another candidate over budget. Returns the new feed array; S is not
+    modified. Intended for score-ranked feeds (explore = 0).
+    """
+    n_rows, k = top.shape
+    budget = np.maximum(1, np.ceil(np.isfinite(S).sum(axis=0) / horizon_days)).astype(np.int64)
+    masked = S.copy()
+    top = top.copy()
+    for _ in range(max_rounds):
+        valid = np.isfinite(np.take_along_axis(masked, top, axis=1)).ravel()
+        rows = np.repeat(np.arange(n_rows), k)[valid]
+        cols = top.ravel()[valid]
+        counts = np.bincount(cols, minlength=S.shape[1])
+        over = np.flatnonzero(counts > budget)
+        if over.size == 0:
+            break
+        changed = []
+        for c in over:
+            viewers = rows[cols == c]
+            order = viewers[np.argsort(-masked[viewers, c], kind="stable")]
+            drop = order[budget[c]:]
+            masked[drop, c] = -np.inf
+            changed.append(drop)
+        r = np.unique(np.concatenate(changed))
+        top[r] = np.argpartition(-masked[r], kth=min(k, S.shape[1]) - 1, axis=1)[:, :k]
+    # Slots whose pick was dropped and had no allowed replacement point at -inf in masked;
+    # make sure they also point at -inf in S so the feed loop skips them.
+    still_dropped = ~np.isfinite(np.take_along_axis(masked, top, axis=1)) & np.isfinite(np.take_along_axis(S, top, axis=1))
+    if still_dropped.any():
+        top[still_dropped] = np.broadcast_to(np.argmin(S, axis=1)[:, None], top.shape)[still_dropped]
+    return top
+
+
 def apply_reservations(top: np.ndarray, S: np.ndarray, reserved: np.ndarray) -> set[tuple[int, int]]:
     """Put each viewer's reserved candidate into their feed, in place.
 
@@ -279,6 +318,8 @@ def run_simulation(
             if reserved is not None:
                 intro_pairs = apply_reservations(top, S, reserved)
                 res.intros_reserved += len(intro_pairs)
+            if strategy.exposure_horizon:
+                top = apply_exposure_budget(S, top, strategy.exposure_horizon)
 
         viewers = rng.permutation(np.flatnonzero(active))
         for v in viewers:

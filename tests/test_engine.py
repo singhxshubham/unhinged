@@ -535,3 +535,43 @@ def test_inbound_queue_reaches_strategies_oldest_first_and_busy_is_live(city):
     feed_matches = {(a, d) for a, b, d in res.matches} | {(b, d) for a, b, d in res.matches}
     checked = [busy for day, u, busy in rec.busy_snapshots if (u, day) in feed_matches]
     assert checked and all(b >= 1 for b in checked)
+
+
+def test_exposure_budget_caps_views_keeps_best_viewers_and_refills():
+    from unhinged.simulation import apply_exposure_budget
+
+    rng = np.random.default_rng(0)
+    S = rng.random((40, 40)).astype(np.float32)
+    S[:, 0] += 2.0  # everyone's top pick is candidate 0
+    np.fill_diagonal(S, -np.inf)
+    top = np.argpartition(-S, kth=2, axis=1)[:, :3]
+    out = apply_exposure_budget(S, top, horizon_days=10)
+    budget = int(np.ceil(39 / 10))
+    holders = np.flatnonzero((out == 0).any(axis=1))
+    assert len(holders) == budget
+    # The viewers who keep candidate 0 are the ones who scored them highest.
+    best = np.argsort(-S[:, 0])[:budget]
+    assert set(holders) == set(best)
+    # Everyone still has 3 distinct allowed profiles, and no candidate is over budget.
+    assert all(len(set(r)) == 3 and np.isfinite(S[v, r]).all() for v, r in enumerate(out))
+    counts = np.bincount(out.ravel(), minlength=40)
+    allowed = np.isfinite(S).sum(axis=0)
+    assert (counts <= np.maximum(1, np.ceil(allowed / 10))).all()
+    S2 = S.copy()
+    apply_exposure_budget(S2, top, horizon_days=10)
+    assert np.array_equal(S2, S)
+
+
+def test_strategies_without_budget_are_unchanged_and_budget_runs_in_simulation(city):
+    pop, pairs = city
+    cfg = SimConfig(days=8, seed=5)
+    truth = GroundTruth(pop, pairs, cfg)
+
+    class NoBudget(ALL_STRATEGIES["paced_pool"]):
+        exposure_horizon = None
+
+    a = run_simulation(pop, pairs, truth, NoBudget(), cfg)
+    b = run_simulation(pop, pairs, truth, ALL_STRATEGIES["paced_inbound"](), cfg)
+    assert a.matches == b.matches and a.dates == b.dates
+    c = run_simulation(pop, pairs, truth, ALL_STRATEGIES["paced_pool"](), cfg)
+    assert len(c.matches) > 0

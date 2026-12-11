@@ -27,6 +27,8 @@ so strategies only have to rank.
 - paced_inbound
                paced_busy, plus busy users review incoming likes in arrival
                order instead of best first
+- paced_pool   paced_inbound, plus a daily exposure budget so people with
+               small eligible pools aren't shown to all of them at once
 - oracle       reciprocal_capacity with the true like odds (simulation-only
                upper bound)
 """
@@ -63,6 +65,7 @@ class Strategy:
     needs_model = False
     needs_truth = False
     explore = 0  # daily feed slots filled with random eligible profiles instead of top scores
+    exposure_horizon: int | None = None  # spread each candidate's remaining pool over this many days
 
     def scores(self, ctx: RankContext) -> np.ndarray:
         raise NotImplementedError
@@ -270,6 +273,20 @@ class PacedInboundStrategy(PacedBusyStrategy):
         return super().order_inbound(user, likers, ctx)
 
 
+class PacedPoolStrategy(PacedInboundStrategy):
+    """paced_inbound, plus a daily exposure budget per candidate.
+
+    Mutual ranking shows people with small eligible pools to most of their
+    best matches in the first few days; once they've all passed, nobody new
+    is left and the person gives up (mostly women with strict filters). The
+    budget spreads each candidate's remaining pool over `exposure_horizon`
+    days.
+    """
+
+    name = "paced_pool"
+    exposure_horizon = 15
+
+
 class OracleStrategy(ReciprocalCapacityStrategy):
     """Reciprocal plus capacity, but with the true like odds instead of the model.
 
@@ -301,6 +318,7 @@ ALL_STRATEGIES: dict[str, type[Strategy]] = {
         PacedMixStrategy,
         PacedBusyStrategy,
         PacedInboundStrategy,
+        PacedPoolStrategy,
         OracleStrategy,
     )
 }
