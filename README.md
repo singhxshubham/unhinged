@@ -13,7 +13,7 @@ Incumbent apps earn more the longer people keep searching and paying for visibil
 ## How the engine works
 
 1. **Mutual hard filters** (`filters.py`): age, distance, and any preference a user marks as a dealbreaker (intent, kids, smoking, drinking, diet). Both people must pass each other's filters.
-2. **Like model** (`predictor.py`): logistic regression that estimates P(A likes B) from logged likes and passes. It only uses data a real app would have.
+2. **Like model** (`predictor.py`): estimates P(A likes B) from logged likes and passes, using only data a real app would have. `logistic` uses profile and popularity features; `taste` adds learned per-user taste factors (collaborative filtering) with shrinkage for new users. Pick with `--like-model`.
 3. **Ranking strategies** (`strategies.py`): decide who each user sees each day and the order they review incoming likes.
 
 | Strategy | Idea |
@@ -23,6 +23,7 @@ Incumbent apps earn more the longer people keep searching and paying for visibil
 | `one_sided` | Show who you're likely to like |
 | `reciprocal` | Show who you'll like AND who'll like you back |
 | `reciprocal_capacity` | Reciprocal, plus don't pile more likes on people who can't review them |
+| `fair_exposure` | reciprocal_capacity, plus a lift for users going days without a match, where the viewer is likely to be into them |
 | `oracle` | Simulation-only ceiling: reciprocal_capacity with the true odds |
 
 ## The simulator
@@ -49,6 +50,6 @@ A 4,000-user, 30-day run takes about 20 seconds per strategy per seed. `--jobs` 
 
 ## Limits of v0.1
 
-- The like model doesn't learn individual taste yet (no collaborative filtering or photo and prompt signals), which caps how well it can rank.
+- The like model doesn't use photo or prompt content. In this simulator better prediction barely changes outcomes anyway; attention allocation matters more (see `docs/experiments/`).
 - Ground truth is a stylised model calibrated to published averages, not real user data. Use it to compare strategies, not to forecast real numbers.
 - Only men seeking women and women seeking men are simulated; the filters already support any combination.

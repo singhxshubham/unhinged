@@ -13,6 +13,8 @@ A dating app for India that aims to beat Hinge by getting people to real dates, 
 
 - Research phase done. Full report: `docs/research/dating-app-algorithms-report.md`. Source notes: `docs/research/notes/`.
 - Building v0.1: matching engine plus a simulated Bangalore market in Python (`src/unhinged/`), to compare ranking strategies before building app screens.
+- Key finding so far (`docs/experiments/2026-12-11-ten-seed-comparison.md`): engagement-style ranking costs about 13% of couples; mutual + capacity ranking ties random on couples but halves wasted likes; all model-based ranking makes more people give up than random. Better prediction isn't the bottleneck; attention allocation is.
+- Workflow: feature branches, independent review before each PR, Shubham reviews and merges.
 
 ## What the research says (read the report for sources)
 

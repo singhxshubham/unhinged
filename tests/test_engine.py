@@ -175,3 +175,142 @@ def test_starvation_counts_active_unmatched_days(city):
     # A user who matched has a reset counter the next day.
     u, d = next((u, d) for u, d in first_match.items() if d + 1 < cfg.days and res.left_day[u] == -1)
     assert rec.starvation[d + 1][u] == pytest.approx(0.0)
+
+
+def _synthetic_events(pop, label_fn, n_events=40000, seed=5):
+    """Random (viewer, target) events with labels from label_fn, split 75/25 in time."""
+    from unhinged.predictor import UserStats
+
+    rng = np.random.default_rng(seed)
+    n = pop.size
+    v = rng.integers(0, n, n_events)
+    t = rng.integers(0, n, n_events)
+    keep = v != t
+    v, t = v[keep], t[keep]
+    y = label_fn(rng, v, t)
+    cut = int(0.75 * v.size)
+    stats = UserStats.empty(n)  # counts only the training events, like a real fit time
+    np.add.at(stats.sent_views, v[:cut], 1)
+    np.add.at(stats.recv_views, t[:cut], 1)
+    np.add.at(stats.sent_likes, v[:cut], y[:cut])
+    np.add.at(stats.recv_likes, t[:cut], y[:cut])
+    return v, t, y, cut, stats
+
+
+def _log_loss(y, p):
+    p = np.clip(p, 1e-7, 1 - 1e-7)
+    return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+
+
+def test_taste_model_learns_hidden_low_rank_taste(city):
+    from unhinged.predictor import LikeModel, TasteModel
+
+    pop, pairs = city
+    hidden = np.random.default_rng(6)
+    taste, traits = hidden.normal(size=(pop.size, 3)), hidden.normal(size=(pop.size, 3))
+
+    def labels(rng, v, t):
+        return rng.random(v.size) < 1 / (1 + np.exp(-1.5 * np.einsum("ij,ij->i", taste[v], traits[t])))
+
+    v, t, y, cut, stats = _synthetic_events(pop, labels)
+    tr, te = slice(0, cut), slice(cut, None)
+    plain = LikeModel().fit_events(v[tr], t[tr], y[tr], stats, pairs)
+    tm = TasteModel(n_users=pop.size, seed=0).fit_events(v[tr], t[tr], y[tr], stats, pairs)
+    auc_plain = auc(y[te], plain.score_new_events(v[te], t[te], pairs))
+    auc_taste = auc(y[te], tm.score_new_events(v[te], t[te], pairs))
+    assert auc_taste > auc_plain + 0.1
+    m = tm.predict_matrix(stats, pairs)
+    assert m.shape == (pop.size, pop.size) and m.dtype == np.float32
+    # The full matrix agrees with per-event scoring
+    assert np.allclose(m[v[te][:200], t[te][:200]], tm.predict_events(v[te][:200], t[te][:200], stats, pairs), atol=1e-3)
+
+
+def test_taste_model_does_not_overfit_noise_even_after_retrains(city):
+    from unhinged.predictor import LikeModel, TasteModel
+
+    pop, pairs = city
+    v, t, y, cut, stats = _synthetic_events(pop, lambda rng, v, t: rng.random(v.size) < 0.3)
+    tr, te = slice(0, cut), slice(cut, None)
+    plain = LikeModel().fit_events(v[tr], t[tr], y[tr], stats, pairs)
+    tm = TasteModel(n_users=pop.size, seed=0)
+    losses = []
+    for _ in range(4):  # warm-started retrains on the same data
+        tm.fit_events(v[tr], t[tr], y[tr], stats, pairs)
+        losses.append(_log_loss(y[te], tm.score_new_events(v[te], t[te], pairs)))
+    plain_loss = _log_loss(y[te], plain.score_new_events(v[te], t[te], pairs))
+    assert losses[0] <= plain_loss + 0.005
+    assert max(losses) <= losses[0] + 0.005
+
+
+def test_taste_model_shrinks_cold_users_more_than_busy_ones(city):
+    from unhinged.predictor import TasteModel
+
+    pop, pairs = city
+    rng0 = np.random.default_rng(1)
+    weights = rng0.pareto(1.0, pop.size) + 0.01  # very uneven activity
+    taste, traits = rng0.normal(size=(pop.size, 3)), rng0.normal(size=(pop.size, 3))
+
+    def labels(rng, v, t):  # real taste signal, so busy users have something to learn
+        return rng.random(v.size) < 1 / (1 + np.exp(-1.5 * np.einsum("ij,ij->i", taste[v], traits[t])))
+
+    rng = np.random.default_rng(2)
+    p = weights / weights.sum()
+    v = rng.choice(pop.size, 30000, p=p)
+    t = rng.integers(0, pop.size, 30000)
+    keep = v != t
+    v, t = v[keep], t[keep]
+    y = labels(rng, v, t)
+    from unhinged.predictor import UserStats
+
+    stats = UserStats.empty(pop.size)
+    np.add.at(stats.sent_views, v, 1)
+    np.add.at(stats.recv_views, t, 1)
+    np.add.at(stats.sent_likes, v, y)
+    np.add.at(stats.recv_likes, t, y)
+    tm = TasteModel(n_users=pop.size, seed=0).fit_events(v, t, y, stats, pairs)
+    counts = np.bincount(v, minlength=pop.size)
+    norms = np.linalg.norm(tm.taste, axis=1)
+    cold, busy = norms[(counts > 0) & (counts <= 2)], norms[counts >= 50]
+    assert cold.size and busy.size
+    assert cold.mean() < busy.mean()
+    # Cold users are pulled below their starting size (init norm about 0.1 * sqrt(8) = 0.28).
+    assert cold.mean() < 0.2
+
+
+def test_make_like_model_rejects_unknown_kind():
+    from unhinged.predictor import make_like_model
+
+    with pytest.raises(ValueError):
+        make_like_model("magic", n_users=3)
+
+
+def test_taste_model_in_simulation_is_not_worse_than_logistic(city):
+    pop, pairs = city
+    aucs = {}
+    for kind in ("logistic", "taste"):
+        cfg = SimConfig(days=14, seed=2, like_model=kind)
+        res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["reciprocal_capacity"](), cfg)
+        assert len(res.matches) > 0
+        aucs[kind] = res.model_auc
+    assert np.isfinite(aucs["taste"]) and aucs["taste"] > 0.5
+    assert aucs["taste"] >= aucs["logistic"] - 0.03
+
+
+def test_strategies_without_a_model_report_no_auc(city):
+    pop, pairs = city
+    cfg = SimConfig(days=10, seed=2)
+    res = run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["random"](), cfg)
+    assert np.isnan(res.model_auc)
+
+
+def test_taste_model_handles_tiny_event_logs(city):
+    from unhinged.predictor import TasteModel, UserStats
+
+    pop, pairs = city
+    v, t, y = np.array([0, 1, 2]), np.array([3, 4, 5]), np.array([True, False, True])
+    stats = UserStats.empty(pop.size)
+    np.add.at(stats.sent_views, v, 1)
+    np.add.at(stats.recv_views, t, 1)
+    tm = TasteModel(n_users=pop.size, seed=0).fit_events(v, t, y, stats, pairs)
+    assert np.isfinite(tm.w).all() and np.isfinite(tm.b)
+    assert np.isfinite(tm.score_new_events(v, t, pairs)).all()

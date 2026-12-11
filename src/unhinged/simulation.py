@@ -24,7 +24,7 @@ import numpy as np
 
 from .filters import PairData
 from .population import MALE, Population
-from .predictor import LikeModel, UserStats, auc, event_features, sigmoid
+from .predictor import UserStats, auc, make_like_model, sigmoid
 from .strategies import RankContext, Strategy
 
 STILL_ACTIVE, FOUND_SOMEONE, GAVE_UP = 0, 1, 2
@@ -43,6 +43,7 @@ class SimConfig:
     giveup_prob: float = 0.08
     male_like_rate: float = 0.45  # share of shown profiles men like (Tinder-style data)
     female_like_rate: float = 0.15
+    like_model: str = "logistic"  # or "taste" (adds learned per-user taste factors)
     seed: int = 0
 
 
@@ -127,8 +128,10 @@ def run_simulation(
     res.left_reason = np.zeros(n, dtype=np.int8)
     res.left_day = np.full(n, -1, dtype=np.int32)
 
-    model = LikeModel()
+    model = make_like_model(cfg.like_model, n_users=n, seed=cfg.seed)
     fitted_on = 0
+    oos_y: list[np.ndarray] = []  # out-of-sample labels and scores, pooled over retrains
+    oos_score: list[np.ndarray] = []
     p_hat = None
 
     def leave(u: int, reason: int, day: int) -> None:
@@ -179,13 +182,18 @@ def run_simulation(
                 recent[u] = len(match_days[u])
 
         # Retrain the like model on everything logged so far.
-        if day >= cfg.warmup_days and (day - cfg.warmup_days) % cfg.retrain_every == 0 and ev_y:
+        # Strategies that don't use the model skip it (and report no AUC).
+        retrain_day = day >= cfg.warmup_days and (day - cfg.warmup_days) % cfg.retrain_every == 0
+        if strategy.needs_model and retrain_day and ev_y:
             v_arr, t_arr, y_arr = np.array(ev_v), np.array(ev_t), np.array(ev_y)
-            if model.fitted and len(y_arr) > fitted_on:  # out-of-sample check on new events
+            if model.fitted and len(y_arr) > fitted_on:
+                # Out-of-sample check: score events logged since the last fit,
+                # using the stats as they were at fit time (no peeking).
                 new = slice(fitted_on, None)
-                X_new = event_features(v_arr[new], t_arr[new], y_arr[new], stats, pairs)
-                res.model_auc = auc(y_arr[new], model.predict_rows(X_new))
-            model.fit(event_features(v_arr, t_arr, y_arr, stats, pairs), y_arr)
+                oos_y.append(y_arr[new])
+                oos_score.append(model.score_new_events(v_arr[new], t_arr[new], pairs))
+                res.model_auc = auc(np.concatenate(oos_y), np.concatenate(oos_score))
+            model.fit_events(v_arr, t_arr, y_arr, stats, pairs)
             fitted_on = len(y_arr)
         p_hat = model.predict_matrix(stats, pairs) if model.fitted else None
 
