@@ -642,3 +642,75 @@ def test_budget_with_explore_is_rejected(city):
     cfg = SimConfig(days=2, seed=0)
     with pytest.raises(ValueError):
         run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), Both(), cfg)
+
+
+def test_exposure_budget_fills_every_slot_that_has_a_candidate_with_budget_left():
+    from unhinged.simulation import apply_exposure_budget
+
+    S, top = _crowded(n=80, k=4, hot=6)
+    out = apply_exposure_budget(S, top, horizon_days=8)
+    budget = np.ceil(np.isfinite(S).sum(axis=0) / 8)
+    shown = np.isfinite(np.take_along_axis(S, out, axis=1))
+    counts = np.bincount(out[shown], minlength=S.shape[0])
+    assert (counts <= budget).all()
+    # No empty slot while some allowed candidate not in that feed still has room.
+    spare = counts < budget
+    for v in range(S.shape[0]):
+        if (~shown[v]).any():
+            options = np.isfinite(S[v]) & spare
+            options[out[v]] = False
+            assert not options.any(), v
+    # With random rounding the budget can only be lower, never higher.
+    out_r = apply_exposure_budget(S, top, horizon_days=8, rng=np.random.default_rng(3))
+    shown_r = np.isfinite(np.take_along_axis(S, out_r, axis=1))
+    assert (np.bincount(out_r[shown_r], minlength=S.shape[0]) <= budget).all()
+
+
+def test_exposure_budget_random_rounding_can_give_zero():
+    from unhinged.simulation import apply_exposure_budget
+
+    n = 30
+    S = np.full((n, n), -np.inf, dtype=np.float32)
+    S[1:4, 0] = 1.0  # candidate 0: 3 possible viewers, horizon 10 -> expected 0.3 a day
+    np.fill_diagonal(S, -np.inf)
+    top = np.zeros((n, 1), dtype=np.int64)
+    top[0, 0] = 1
+    shown_days = 0
+    for day in range(400):
+        out = apply_exposure_budget(S, top, horizon_days=10, rng=np.random.default_rng([0, day]))
+        shown_days += int(((out == 0) & np.isfinite(np.take_along_axis(S, out, axis=1))).sum())
+    assert 0.2 < shown_days / 400 < 0.4  # about 0.3 views a day on average
+
+
+def test_paced_busy_priority_without_recent_info_is_plain_scores():
+    from unhinged.strategies import PacedBusyStrategy
+
+    ctx = _fair_ctx(np.full((3, 3), 0.5, dtype=np.float32), [0.0] * 3)
+    ctx.recent_matches = None
+    assert PacedBusyStrategy().exposure_priority(ctx, np.zeros((3, 3), dtype=np.float32)) is None
+    ctx.recent_matches = np.array([1, 0, 0])
+    S = np.array([[-np.inf, 5.0, 5.0], [0.0, -np.inf, 0.0], [0.0, 0.0, -np.inf]], dtype=np.float32)
+    prio = PacedBusyStrategy().exposure_priority(ctx, S)  # scores outside [0, 1] still order correctly
+    assert prio[0, 1] < prio[2, 1]
+
+
+def test_budget_holds_inside_the_simulation(city, monkeypatch):
+    import unhinged.simulation as sim
+
+    original = sim.apply_exposure_budget
+    violations = []
+
+    def spy(S, top, horizon_days, priority=None, rng=None):
+        out = original(S, top, horizon_days, priority=priority, rng=rng)
+        remaining = np.isfinite(S).sum(axis=0) / horizon_days
+        shown = np.isfinite(np.take_along_axis(S, out, axis=1))
+        counts = np.bincount(out[shown], minlength=S.shape[0])
+        violations.append(int((counts > np.ceil(remaining)).sum()))
+        return out
+
+    monkeypatch.setattr(sim, "apply_exposure_budget", spy)
+    pop, pairs = city
+    cfg = SimConfig(days=10, seed=2)
+    res = sim.run_simulation(pop, pairs, GroundTruth(pop, pairs, cfg), ALL_STRATEGIES["paced_pool"](), cfg)
+    assert violations and sum(violations) == 0
+    assert (res.empty_feed_days >= 0).all() and res.empty_feed_days.sum() > 0

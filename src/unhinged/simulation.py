@@ -100,6 +100,7 @@ class SimResult:
     intros_shown: int = 0  # of those, how many the viewer saw (both still active)
     intros_liked: int = 0  # of those, how many the viewer liked
     feed_views: np.ndarray | None = None  # profiles each user actually saw in their feed
+    empty_feed_days: np.ndarray | None = None  # days a user was active but saw no feed profile
     model_auc: float = float("nan")
 
 
@@ -137,7 +138,6 @@ def apply_exposure_budget(
     horizon_days: int,
     priority: np.ndarray | None = None,
     rng: np.random.Generator | None = None,
-    max_rounds: int = 50,
 ) -> np.ndarray:
     """Limit how many viewers see each candidate today, so small pools last.
 
@@ -147,14 +147,15 @@ def apply_exposure_budget(
     fraction is rounded randomly, so small pools get an unbiased rate (a
     budget of 0 on some days); without one it is rounded up.
 
-    Where more feeds hold a candidate than the budget allows, the viewers
-    with the highest `priority` (default: S) keep them. Only the dropped
-    slots are refilled, with each viewer's next best allowed profile not
-    already in their feed; other slots are untouched. Rounds repeat until no
-    candidate is over budget; on the last round dropped slots stay empty, so
-    the budget always holds. An empty slot points at the viewer's own index,
-    which is never allowed (S must be square with a -inf diagonal), so the
-    feed loop skips it. S is not modified.
+    1. Where more feeds hold a candidate than the budget allows, the viewers
+       with the highest `priority` (default: S) keep them.
+    2. Each dropped slot is refilled with the viewer's best allowed profile
+       that is not already in their feed and still has budget left; counts
+       update as slots fill, so the budget always holds.
+    3. A slot with nothing left to fill points at the viewer's own index,
+       which is never allowed (S must be square with a -inf diagonal), so the
+       feed loop skips it.
+    Only dropped slots change. S is not modified.
     """
     n_rows, k = top.shape
     if S.shape[0] != S.shape[1] or np.isfinite(np.diagonal(S)).any():
@@ -167,34 +168,34 @@ def apply_exposure_budget(
         whole = np.floor(remaining)
         budget = whole + (rng.random(remaining.shape[0]) < remaining - whole)
     budget = budget.astype(np.int64)
-    masked = S.copy()
     top = top.copy()
-    for round_ in range(max_rounds):
-        rr, kk = np.nonzero(np.isfinite(np.take_along_axis(masked, top, axis=1)))
-        cols = top[rr, kk]
-        over = np.flatnonzero(np.bincount(cols, minlength=S.shape[1]) > budget)
-        if over.size == 0:
-            break
-        dropped: dict[int, list[int]] = {}
-        for c in over:
-            sel = np.flatnonzero(cols == c)
-            order = sel[np.argsort(-prio[rr[sel], c], kind="stable")]
-            for idx in order[budget[c]:]:
-                v, pos = int(rr[idx]), int(kk[idx])
-                masked[v, c] = -np.inf
-                top[v, pos] = v  # empty until refilled
-                dropped.setdefault(v, []).append(pos)
-        if round_ == max_rounds - 1:
-            break  # leave them empty: the budget must hold
-        for v, positions in dropped.items():
-            row = masked[v].copy()
-            row[top[v]] = -np.inf  # nothing already in the feed
-            m = len(positions)
-            picks = np.argpartition(-row, kth=min(m, row.shape[0]) - 1)[:m]
-            picks = picks[np.argsort(-row[picks])]
-            for pos, c in zip(positions, picks):
-                if np.isfinite(row[c]):
-                    top[v, pos] = c
+
+    rr, kk = np.nonzero(np.isfinite(np.take_along_axis(S, top, axis=1)))
+    cols = top[rr, kk]
+    counts = np.bincount(cols, minlength=S.shape[1])
+    dropped: dict[int, list[int]] = {}
+    for c in np.flatnonzero(counts > budget):
+        sel = np.flatnonzero(cols == c)
+        order = sel[np.argsort(-prio[rr[sel], c], kind="stable")]
+        for idx in order[budget[c]:]:
+            v, pos = int(rr[idx]), int(kk[idx])
+            top[v, pos] = v  # empty until refilled
+            dropped.setdefault(v, []).append(pos)
+        counts[c] = budget[c]
+
+    full = counts >= budget
+    for v, positions in dropped.items():
+        row = np.where(full, -np.inf, S[v])
+        row[top[v]] = -np.inf  # nothing already in the feed
+        for pos in positions:
+            c = int(np.argmax(row))
+            if not np.isfinite(row[c]):
+                break
+            top[v, pos] = c
+            row[c] = -np.inf
+            counts[c] += 1
+            if counts[c] >= budget[c]:
+                full[c] = True
     return top
 
 
@@ -246,6 +247,7 @@ def run_simulation(
     res.left_reason = np.zeros(n, dtype=np.int8)
     res.left_day = np.full(n, -1, dtype=np.int32)
     res.feed_views = np.zeros(n, dtype=np.int64)
+    res.empty_feed_days = np.zeros(n, dtype=np.int64)
     if strategy.exposure_horizon and strategy.explore:
         raise ValueError("exposure_horizon can't be combined with explore slots yet")
 
@@ -349,7 +351,12 @@ def run_simulation(
             # Budget first, so guaranteed introductions are never dropped by it.
             if strategy.exposure_horizon:
                 top = apply_exposure_budget(
-                    S, top, strategy.exposure_horizon, priority=strategy.exposure_priority(ctx, S), rng=rng
+                    S,
+                    top,
+                    strategy.exposure_horizon,
+                    priority=strategy.exposure_priority(ctx, S),
+                    # Own stream, so budget rounding doesn't shift the main random draws.
+                    rng=np.random.default_rng([cfg.seed, day, 1]),
                 )
             reserved = strategy.reserve(ctx, S, top)
             if reserved is not None:
@@ -357,6 +364,7 @@ def run_simulation(
                 res.intros_reserved += len(intro_pairs)
 
         viewers = rng.permutation(np.flatnonzero(active))
+        views_before_feed = res.feed_views.copy()
         for v in viewers:
             for c in top[v][np.argsort(-S[v, top[v]])]:
                 if not np.isfinite(S[v, c]) or not (active[v] and active[c]) or seen[v, c]:
@@ -372,6 +380,8 @@ def run_simulation(
                         make_match(v, c, day)
                     else:
                         inbound[c].append((v, day))
+
+        res.empty_feed_days[viewers[res.feed_views[viewers] == views_before_feed[viewers]]] += 1
 
         # 2. Review inbound likes
         # Matches made in today's feed count from now on (strategies that

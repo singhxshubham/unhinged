@@ -256,7 +256,11 @@ class PacedBusyStrategy(ReciprocalCapacityStrategy):
         if ctx.recent_matches is None:
             return None
         busy = ctx.recent_matches > 0
-        return np.where(busy[:, None], S - 2.0, S)
+        finite = S[np.isfinite(S)]
+        if finite.size == 0:
+            return S
+        offset = float(finite.max() - finite.min()) + 1.0  # puts every busy score below every dry one
+        return np.where(busy[:, None], S - offset, S)
 
 
 class PacedInboundStrategy(PacedBusyStrategy):
